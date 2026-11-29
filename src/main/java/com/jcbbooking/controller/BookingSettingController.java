@@ -46,6 +46,7 @@ public class BookingSettingController {
                 .notifyAdminWhenUnassigned(settings.getNotifyAdminWhenUnassigned())
                 .mapKey(settings.getMapKey())
                 .supportPhone(settings.getSupportPhone())
+                .supportEmail(settings.getSupportEmail())
                 .fcmServerKey(settings.getFcmServerKey() != null ? "******" : null)
                 .fcmProjectId(settings.getFcmProjectId())
                 .pushEnabled(settings.getPushEnabled())
@@ -93,6 +94,7 @@ public class BookingSettingController {
         if (request.getNotifyAdminWhenUnassigned() != null) existing.setNotifyAdminWhenUnassigned(request.getNotifyAdminWhenUnassigned());
         if (request.getMapKey() != null) existing.setMapKey(request.getMapKey());
         if (request.getSupportPhone() != null) existing.setSupportPhone(request.getSupportPhone());
+        if (request.getSupportEmail() != null) existing.setSupportEmail(request.getSupportEmail());
 
         // Push settings
         if (request.getFcmServerKey() != null && !request.getFcmServerKey().isEmpty() && !"******".equals(request.getFcmServerKey())) {

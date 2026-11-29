@@ -41,6 +41,7 @@ public class BookingController {
     private final WebSocketNotificationService webSocketNotificationService;
     private final ProductRepository productRepository;
     private final RentalPackageRepository rentalPackageRepository;
+    private final UserRepository userRepository;
     private final com.jcbbooking.service.FcmNotificationService fcmNotificationService;
     private final com.jcbbooking.service.scheduler.BookingSchedulerService bookingSchedulerService;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -124,6 +125,13 @@ public class BookingController {
                     return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.error("Unauthorized access to booking"));
                 }
             }
+        }
+
+        if (booking.getCustomerId() != null) {
+            userRepository.findById(booking.getCustomerId()).ifPresent(u -> {
+                booking.setCustomerName(u.getFullName());
+                booking.setCustomerPhone(u.getPhone());
+            });
         }
 
         return ResponseEntity.ok(ApiResponse.success("Booking retrieved successfully", booking));
@@ -238,7 +246,8 @@ public class BookingController {
         }
 
         if (bookingRequest.getBookingNumber() == null || bookingRequest.getBookingNumber().trim().isEmpty()) {
-            bookingRequest.setBookingNumber("BK-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
+            long nextCount = bookingRepository.count() + 1;
+            bookingRequest.setBookingNumber(String.format("RENTRON-%02d", nextCount));
         }
 
         // Generate 4-digit ride verification OTP and SHA-256 hash with security parameters
@@ -893,12 +902,47 @@ public class BookingController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(ApiResponse.error("Authentication required to access invoice"));
         }
 
+        BookingSetting setting = bookingAssignmentService.getOrInitSettings();
+        String supportPhone = (setting != null && setting.getSupportPhone() != null && !setting.getSupportPhone().isBlank())
+                ? setting.getSupportPhone() : "+91 44 4000 1234";
+        String supportEmail = (setting != null && setting.getSupportEmail() != null && !setting.getSupportEmail().isBlank())
+                ? setting.getSupportEmail() : "billing@rentron.example";
+
         Map<String, Object> invoice = new HashMap<>();
         invoice.put("bookingId", booking.getId());
         invoice.put("bookingNumber", booking.getBookingNumber());
-        invoice.put("invoiceNumber", "INV-" + (50000 + booking.getId()));
+        invoice.put("invoiceNumber", "RN-2026-" + String.format("%05d", booking.getId()));
         invoice.put("date", booking.getCreatedAt());
         invoice.put("customerId", booking.getCustomerId());
+
+        // Company Details & Office Address
+        invoice.put("companyName", "Rentron Mobility Services Pvt. Ltd.");
+        invoice.put("officeAddress", "12, Mount Road, Guindy, Chennai, Tamil Nadu 600032, India");
+        invoice.put("companyGstin", "33AABCR1234F1Z5");
+        invoice.put("supportPhone", supportPhone);
+        invoice.put("supportEmail", supportEmail);
+        invoice.put("website", "www.rentron.in");
+        invoice.put("sacCode", "996601");
+
+        // Customer Details
+        if (booking.getCustomerId() != null) {
+            userRepository.findById(booking.getCustomerId()).ifPresent(u -> {
+                invoice.put("customerName", u.getFullName());
+                invoice.put("customerPhone", u.getPhone());
+                invoice.put("customerEmail", u.getEmail());
+            });
+        }
+
+        // Driver & Vehicle Details
+        if (booking.getDriverId() != null) {
+            driverRepository.findById(booking.getDriverId()).ifPresent(d -> {
+                invoice.put("driverName", d.getFullName());
+                invoice.put("driverPhone", d.getPhone());
+                invoice.put("vehicleType", d.getSelectedVehicleType());
+                invoice.put("vehicleModel", d.getSelectedMachineryModel());
+            });
+        }
+
         invoice.put("bookingType", booking.getBookingType());
         invoice.put("pickupAddress", booking.getPickupAddressText());
         invoice.put("destinationAddress", booking.getDestinationAddressText());

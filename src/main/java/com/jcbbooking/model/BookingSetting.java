@@ -81,6 +81,10 @@ public class BookingSetting {
 	@Column(name = "support_phone", length = 30)
 	private String supportPhone = "+91 98765 43210";
 
+	@Builder.Default
+	@Column(name = "support_email", length = 100)
+	private String supportEmail = "support@rentron.in";
+
 	// --- Push Notification Configuration (FCM) ---
 	@Column(name = "fcm_server_key", length = 500)
 	private String fcmServerKey;

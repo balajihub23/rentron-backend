@@ -430,6 +430,12 @@ public class DriverProfileController {
 
         List<String> activeStatuses = List.of("ASSIGNED", "ACCEPTED", "DRIVER_ON_THE_WAY", "ARRIVED", "STARTED", "IN_PROGRESS");
         com.jcbbooking.model.Booking active = bookingRepository.findFirstByDriverIdAndStatusInOrderByCreatedAtDesc(driver.getId(), activeStatuses).orElse(null);
+        if (active != null && active.getCustomerId() != null) {
+            userRepository.findById(active.getCustomerId()).ifPresent(u -> {
+                active.setCustomerName(u.getFullName());
+                active.setCustomerPhone(u.getPhone());
+            });
+        }
 
         return ResponseEntity.ok(ApiResponse.success("Active job retrieved", active));
     }
@@ -634,6 +640,14 @@ public class DriverProfileController {
         }
 
         List<com.jcbbooking.model.Booking> jobs = bookingRepository.findAllByDriverIdOrderByCreatedAtDesc(driver.getId());
+        for (com.jcbbooking.model.Booking b : jobs) {
+            if (b.getCustomerId() != null) {
+                userRepository.findById(b.getCustomerId()).ifPresent(u -> {
+                    b.setCustomerName(u.getFullName());
+                    b.setCustomerPhone(u.getPhone());
+                });
+            }
+        }
         return ResponseEntity.ok(ApiResponse.success("Job history retrieved", jobs));
     }
 

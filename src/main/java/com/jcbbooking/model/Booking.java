@@ -239,4 +239,10 @@ public class Booking {
     @UpdateTimestamp
     @Column(name = "updated_at", nullable = false, columnDefinition = "TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
     private LocalDateTime updatedAt;
+
+    @Transient
+    private String customerName;
+
+    @Transient
+    private String customerPhone;
 }
