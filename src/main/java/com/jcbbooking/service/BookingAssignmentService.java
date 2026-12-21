@@ -21,6 +21,7 @@ import java.util.concurrent.*;
 @RequiredArgsConstructor
 @Slf4j
 public class BookingAssignmentService {
+    private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
     private final BookingRepository bookingRepository;
     private final AddressRepository addressRepository;
@@ -65,6 +66,8 @@ public class BookingAssignmentService {
             return;
         }
 
+        if ("SCHEDULED".equals(booking.getStatus()) || (booking.getScheduledPickupAt() != null
+                && booking.getScheduledPickupAt().isAfter(LocalDateTime.now()))) return;
         BookingSetting settings = getOrInitSettings();
         if (!"AUTO".equalsIgnoreCase(settings.getAssignmentType())) {
             log.info("Assignment type is MANUAL for booking ID {}. Skipping auto-assignment.", bookingId);
@@ -128,90 +131,123 @@ public class BookingAssignmentService {
         if (!candidates.isEmpty()) {
             log.info("Found {} eligible candidates in Layer {} for Booking ID {}", candidates.size(), layerIndex, bookingId);
 
-            // Log Assignment Offers & Broadcast WebSocket Notifications
-            for (CandidateWrapper cand : candidates) {
-                BookingAssignment assignment = BookingAssignment.builder()
-                        .bookingId(bookingId)
-                        .layerIndex(layerIndex)
-                        .radiusKm(maxLayerRadiusKm)
-                        .candidateType(cand.type)
-                        .candidateId(cand.id)
-                        .candidateUserId(cand.userId)
-                        .distanceKm(cand.distanceKm)
-                        .status("OFFERED")
-                        .build();
-                bookingAssignmentRepository.save(assignment);
+            offerCandidates(booking, layerIndex, maxLayerRadiusKm, pickupLat, pickupLon, settings, candidates);
+        } else {
+            advanceSearch(booking, layerIndex, maxLayerRadiusKm, pickupLat, pickupLon, settings);
+        }
+    }
 
-                Map<String, Object> offerPayload = new HashMap<>();
-                offerPayload.put("type", "NEW_BOOKING");
-                offerPayload.put("bookingId", bookingId);
-                offerPayload.put("bookingNumber", booking.getBookingNumber());
-                offerPayload.put("layerIndex", layerIndex);
-                offerPayload.put("radiusKm", maxLayerRadiusKm);
-                offerPayload.put("distanceKm", cand.distanceKm);
-                offerPayload.put("totalAmount", booking.getTotalAmount() != null ? booking.getTotalAmount() : booking.getEstimatedFare());
-                offerPayload.put("expiresInSeconds", settings.getAssignmentTimeoutSeconds());
-                offerPayload.put("pickupAddress", booking.getPickupAddressText());
-                offerPayload.put("stopAddress", booking.getStopAddressText());
-                offerPayload.put("destinationAddress", booking.getDestinationAddressText());
-                String prodName = "Vehicle";
-                String vType = "STANDARD";
-                if (booking.getProductId() != null) {
-                    Product p = productRepository.findById(booking.getProductId()).orElse(null);
-                    if (p != null) {
-                        prodName = p.getName();
-                        vType = p.getProductType();
-                    }
-                }
-                offerPayload.put("productName", prodName);
-                offerPayload.put("vehicleType", vType);
-                offerPayload.put("bookingType", booking.getBookingType());
-                offerPayload.put("driverAmount", booking.getDriverAmount() != null ? booking.getDriverAmount() : (booking.getTotalAmount() != null ? booking.getTotalAmount() * 0.8 : 0.0));
-                offerPayload.put("candidateId", cand.id);
-                offerPayload.put("candidateType", cand.type);
-                if ("DRIVER".equalsIgnoreCase(cand.type)) {
-                    offerPayload.put("driverId", cand.id);
-                }
-                offerPayload.put("userId", cand.userId);
-                offerPayload.put("offeredAt", LocalDateTime.now().toString());
+    @Async
+    public void offerFromAdmin(Booking booking, Driver driver) {
+        BookingSetting settings = getOrInitSettings();
+        offerCandidates(booking, 0, settings.getMaxRadiusKm(), 0, 0, settings, List.of(
+            new CandidateWrapper("DRIVER",driver.getId(),driver.getUserId(),0,driver.getRating() == null ? 0 : driver.getRating())));
+    }
 
-                webSocketNotificationService.sendBookingOfferToUser(cand.userId, offerPayload);
-                if (cand.userId != null) {
-                    try {
-                        fcmNotificationService.sendBookingOfferPush(
-                                cand.userId,
-                                bookingId,
-                                booking.getBookingNumber(),
-                                booking.getPickupAddressText(),
-                                booking.getTotalAmount() != null ? booking.getTotalAmount() : booking.getEstimatedFare()
-                        );
-                    } catch (Exception e) {
-                        log.warn("FCM push offer failed for user {}: {}", cand.userId, e.getMessage());
-                    }
+    private void offerCandidates(Booking booking,int layerIndex,double maxLayerRadiusKm,double pickupLat,
+            double pickupLon,BookingSetting settings,List<CandidateWrapper> candidates) {
+        Long bookingId = booking.getId();
+        Set<Long> batch = new HashSet<>();
+        // Log Assignment Offers & Broadcast WebSocket Notifications
+        for (CandidateWrapper cand : candidates) {
+            BookingAssignment assignment = BookingAssignment.builder()
+                    .bookingId(bookingId)
+                    .layerIndex(layerIndex)
+                    .radiusKm(maxLayerRadiusKm)
+                    .candidateType(cand.type)
+                    .candidateId(cand.id)
+                    .candidateUserId(cand.userId)
+                    .distanceKm(cand.distanceKm)
+                    .status("OFFERED")
+                    .build();
+            bookingAssignmentRepository.save(assignment);
+            batch.add(assignment.getId());
+
+            Map<String, Object> offerPayload = new HashMap<>();
+            offerPayload.put("type", "NEW_BOOKING");
+            offerPayload.put("bookingId", bookingId);
+            offerPayload.put("bookingNumber", booking.getBookingNumber());
+            offerPayload.put("layerIndex", layerIndex);
+            offerPayload.put("radiusKm", maxLayerRadiusKm);
+            offerPayload.put("distanceKm", cand.distanceKm);
+            offerPayload.put("totalAmount", booking.getTotalAmount() != null ? booking.getTotalAmount() : booking.getEstimatedFare());
+            offerPayload.put("expiresInSeconds", settings.getAssignmentTimeoutSeconds());
+            offerPayload.put("pickupLatitude", booking.getPickupLatitude());
+            offerPayload.put("pickupLongitude", booking.getPickupLongitude());
+            offerPayload.put("scheduledPickupAt", booking.getScheduledPickupAt());
+            offerPayload.put("rentalPackage", booking.getRentalPackage());
+            offerPayload.put("outstationTripType", booking.getOutstationTripType());
+            offerPayload.put("returnAt", booking.getReturnAt());
+            offerPayload.put("pickupAddress", booking.getPickupAddressText());
+            offerPayload.put("stopAddress", booking.getStopAddressText());
+            offerPayload.put("destinationAddress", booking.getDestinationAddressText());
+            String prodName = "Vehicle";
+            String vType = "STANDARD";
+            if (booking.getProductId() != null) {
+                Product p = productRepository.findById(booking.getProductId()).orElse(null);
+                if (p != null) {
+                    prodName = p.getName();
+                    vType = p.getProductType();
                 }
             }
+            offerPayload.put("productName", prodName);
+            offerPayload.put("workType", booking.getWorkType());
+            offerPayload.put("durationHours", booking.getDurationHours());
+            offerPayload.put("vehicleModelId", booking.getVehicleModelId());
+            offerPayload.put("vehicleSubModelId", booking.getVehicleSubModelId());
+            offerPayload.put("vehicleType", vType);
+            offerPayload.put("bookingType", booking.getBookingType());
+            offerPayload.put("driverAmount", booking.getDriverAmount() != null ? booking.getDriverAmount() : (booking.getTotalAmount() != null ? booking.getTotalAmount() * 0.8 : 0.0));
+            offerPayload.put("candidateId", cand.id);
+            offerPayload.put("candidateType", cand.type);
+            if ("DRIVER".equalsIgnoreCase(cand.type)) {
+                offerPayload.put("driverId", cand.id);
+            }
+            offerPayload.put("userId", cand.userId);
+            offerPayload.put("offeredAt", LocalDateTime.now().toString());
 
-            // Schedule timeout before progressing to next layer
-            int timeoutSec = settings.getAssignmentTimeoutSeconds();
-            double nextMinRadius = maxLayerRadiusKm;
-            double nextMaxRadius = maxLayerRadiusKm + settings.getRadiusIncrementKm();
-
-            scheduler.schedule(() -> {
-                Booking freshBooking = bookingRepository.findById(bookingId).orElse(null);
-                // FIXED precedence bug: grouping with parentheses
-                if (freshBooking != null && ("PENDING".equalsIgnoreCase(freshBooking.getStatus())
-                        || "CONFIRMED".equalsIgnoreCase(freshBooking.getStatus())
-                        || "SEARCHING_DRIVER".equalsIgnoreCase(freshBooking.getStatus()))) {
-
-                    if (nextMinRadius < settings.getMaxRadiusKm()) {
-                        executeLayerSearch(bookingId, layerIndex + 1, nextMinRadius, Math.min(nextMaxRadius, settings.getMaxRadiusKm()), pickupLat, pickupLon, settings);
-                    } else {
-                        handleAdminFallback(freshBooking, settings);
-                    }
+            webSocketNotificationService.sendBookingOfferToUser(cand.userId, offerPayload);
+            if (cand.userId != null) {
+                try {
+                    fcmNotificationService.sendBookingOfferPush(
+                            cand.userId,
+                            bookingId,
+                            booking.getBookingNumber(),
+                            booking.getPickupAddressText(),
+                            booking.getTotalAmount() != null ? booking.getTotalAmount() : booking.getEstimatedFare()
+                    );
+                } catch (Exception e) {
+                    log.warn("FCM push offer failed for user {}: {}", cand.userId, e.getMessage());
                 }
-            }, timeoutSec, TimeUnit.SECONDS);
+            }
+        }
 
-        } else {
+        // Schedule timeout before progressing to next layer
+        int timeoutSec = settings.getAssignmentTimeoutSeconds();
+        double nextMinRadius = maxLayerRadiusKm;
+        double nextMaxRadius = maxLayerRadiusKm + settings.getRadiusIncrementKm();
+
+        scheduler.schedule(() -> {
+            Booking freshBooking = bookingRepository.findById(bookingId).orElse(null);
+            // A withdrawal can restart matching before the previous offer timer fires.
+            if (freshBooking != null && bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(bookingId)
+                    .stream().findFirst().filter(latest -> !batch.contains(latest.getId())).isPresent()) return;
+            if (freshBooking != null && ("PENDING".equalsIgnoreCase(freshBooking.getStatus())
+                    || "CONFIRMED".equalsIgnoreCase(freshBooking.getStatus())
+                    || "SEARCHING_DRIVER".equalsIgnoreCase(freshBooking.getStatus()))) {
+
+                if (nextMinRadius < settings.getMaxRadiusKm()) {
+                    executeLayerSearch(bookingId, layerIndex + 1, nextMinRadius, Math.min(nextMaxRadius, settings.getMaxRadiusKm()), pickupLat, pickupLon, settings);
+                } else {
+                    handleAdminFallback(freshBooking, settings);
+                }
+            }
+        }, timeoutSec, TimeUnit.SECONDS);
+    }
+
+    private void advanceSearch(Booking booking,int layerIndex,double maxLayerRadiusKm,double pickupLat,
+            double pickupLon,BookingSetting settings) {
+        Long bookingId = booking.getId();
             log.info("No eligible candidates found in Layer {} for Booking ID {}. Checking next layer...", layerIndex, bookingId);
             double nextMinRadius = maxLayerRadiusKm;
             double nextMaxRadius = maxLayerRadiusKm + settings.getRadiusIncrementKm();
@@ -221,7 +257,6 @@ public class BookingAssignmentService {
             } else {
                 handleAdminFallback(booking, settings);
             }
-        }
     }
 
     private void handleAdminFallback(Booking booking, BookingSetting settings) {
@@ -232,19 +267,10 @@ public class BookingAssignmentService {
         alert.put("message", "No driver accepted the booking within maximum radius of " + settings.getMaxRadiusKm() + " KM.");
         alert.put("maxRadiusKm", settings.getMaxRadiusKm());
 
+        if (bookingRepository.finishUnmatchedSearch(bookingId) == 0) return;
         webSocketNotificationService.sendAdminAssignmentFailedNotification(alert);
         webSocketNotificationService.sendBookingLifecycleEvent(bookingId, "NO_DRIVER_AVAILABLE", alert);
-
-        try {
-            bookingAssignmentRepository.deleteAllByBookingId(bookingId);
-            bookingEventHistoryRepository.deleteAllByBookingId(bookingId);
-            bookingRepository.deleteById(bookingId);
-            log.info("Cleaned up unaccepted booking request ID {} since no driver accepted", bookingId);
-        } catch (Exception e) {
-            log.warn("Failed to delete unaccepted booking ID {}: {}", bookingId, e.getMessage());
-            booking.setStatus("NO_DRIVER_AVAILABLE");
-            bookingRepository.save(booking);
-        }
+        notifyUpdate(booking.getCustomerId(), bookingId, "NO_DRIVER_AVAILABLE", "No available driver accepted your booking", 0);
     }
 
     /**
@@ -273,7 +299,7 @@ public class BookingAssignmentService {
 
         // Check if offer expired based on timeout
         if (myAssignment.getOfferedAt() != null &&
-                myAssignment.getOfferedAt().plusSeconds(settings.getAssignmentTimeoutSeconds() + 10).isBefore(LocalDateTime.now())) {
+                myAssignment.getOfferedAt().plusSeconds(settings.getAssignmentTimeoutSeconds()).compareTo(LocalDateTime.now()) <= 0) {
             log.warn("Acceptance rejected: offer has timed out for candidate {} ID {} on booking {}", candidateType, candidateId, bookingId);
             myAssignment.setStatus("EXPIRED");
             myAssignment.setRespondedAt(LocalDateTime.now());
@@ -370,12 +396,25 @@ public class BookingAssignmentService {
         assignedPayload.put("status", "ASSIGNED");
         assignedPayload.put("driverId", targetDriverId);
         assignedPayload.put("contractorId", targetContractorId);
-        webSocketNotificationService.sendBookingLifecycleEvent(bookingId, "DRIVER_ASSIGNED", assignedPayload);
-
-        if (userId != null) {
-            try {
+        assignedPayload.put("bookingNumber", booking.getBookingNumber());
+        Runnable notifyAccepted = () -> {
+            webSocketNotificationService.sendBookingLifecycleEvent(bookingId, "DRIVER_ASSIGNED", assignedPayload);
+            if (booking.getCustomerId() != null) {
+                webSocketNotificationService.sendBookingEventToUser(booking.getCustomerId(), "DRIVER_ASSIGNED", assignedPayload);
+                fcmNotificationService.sendCustomerAcceptedPush(booking.getCustomerId(), bookingId, booking.getBookingNumber());
+            }
+            if (userId != null) {
                 fcmNotificationService.sendBookingAssignedPush(userId, bookingId, booking.getBookingNumber());
-            } catch (Exception ignored) {}
+            }
+        };
+        // A customer opening the alert must see the committed assignment.
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCommit() { notifyAccepted.run(); }
+                });
+        } else {
+            notifyAccepted.run();
         }
 
         log.info("Booking ID {} successfully ASSIGNED to {} ID {}", bookingId, candidateType, candidateId);
@@ -394,7 +433,11 @@ public class BookingAssignmentService {
 
         if (myAssignmentOpt.isPresent()) {
             BookingAssignment assignment = myAssignmentOpt.get();
+            Booking booking = bookingRepository.lockById(bookingId).orElse(null);
+            if (booking == null || userId == null || !userId.equals(assignment.getCandidateUserId())
+                    || !List.of("PENDING","CONFIRMED","SEARCHING_DRIVER").contains(booking.getStatus())) return false;
             assignment.setStatus("REJECTED");
+            notifyUpdate(booking.getCustomerId(), bookingId, "OFFER_REJECTED", "One driver declined your request", 0);
             assignment.setRejectionReason(reason != null ? reason : "Declined by driver");
             assignment.setRespondedAt(LocalDateTime.now());
             bookingAssignmentRepository.save(assignment);
@@ -406,30 +449,86 @@ public class BookingAssignmentService {
         return false;
     }
 
-    /**
-     * Periodic background durable scheduler for scheduled bookings (Task 8).
-     * Runs every 60 seconds to scan and dispatch scheduled rides when lead time is reached.
-     */
-    @Scheduled(fixedDelay = 60000)
+    @Transactional
+    public boolean withdrawBeforePickup(Long id, Long driver, Long user) {
+        Booking b = bookingRepository.lockById(id).orElse(null);
+        if (b == null || !driver.equals(b.getDriverId()) || !"ASSIGNED".equals(b.getStatus())
+                || "PAID".equals(b.getPaymentStatus()) || !"AUTO".equalsIgnoreCase(getOrInitSettings().getAssignmentType())) return false;
+        var accepted = bookingAssignmentRepository.findFirstByBookingIdAndCandidateTypeAndCandidateIdAndStatus(
+                id,"DRIVER",driver,"ACCEPTED").orElse(null);
+        if (accepted == null || !user.equals(accepted.getCandidateUserId())) return false;
+        accepted.setStatus("REJECTED");
+        accepted.setRespondedAt(LocalDateTime.now());
+        accepted.setRejectionReason("Withdrew before pickup");
+        if (Boolean.TRUE.equals(b.getTipApproved())) applyTip(b, -b.getDriverTip());
+        if (b.getRequestedTip() != null) b.setDriverTip(0.0);
+        b.setRequestedTip(null);
+        b.setTipApproved(null);
+        b.setDriverId(null);
+        b.setContractorId(null);
+        b.setStatus("SEARCHING_DRIVER");
+        notifyUpdate(b.getCustomerId(), id, "OFFER_REJECTED", "Your driver withdrew. Searching again", 0);
+        return true;
+    }
+
+    public void notifyUpdate(Long recipient, Long bookingId, String kind, String title, int amount) {
+        if (recipient == null) return;
+        Runnable send = () -> {
+            webSocketNotificationService.sendBookingEventToUser(recipient, kind,
+                    Map.of("bookingId", bookingId, "amount", amount));
+            fcmNotificationService.sendUpdate(recipient, title, Map.of("type", kind,
+                    "bookingId", bookingId.toString(), "amount", String.valueOf(amount)));
+        };
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                new org.springframework.transaction.support.TransactionSynchronization() {
+                    @Override public void afterCommit() { send.run(); }
+                });
+        } else send.run();
+    }
+
+    private boolean canRequestTip(Booking b) {
+        return b != null && b.getDriverId() != null && !"PAID".equalsIgnoreCase(b.getPaymentStatus())
+            && List.of("ASSIGNED","ACCEPTED","DRIVER_ON_THE_WAY","ARRIVED").contains(b.getStatus())
+            && (b.getDriverTip() == null || b.getDriverTip() == 0);
+    }
+
+    @Transactional
+    public boolean requestTip(Long id, Long driverId, int amount) {
+        Booking b = bookingRepository.lockById(id).orElse(null);
+        if (!canRequestTip(b) || !b.getDriverId().equals(driverId) || b.getRequestedTip() != null
+                || !List.of(20,50,100).contains(amount)) return false;
+        b.setRequestedTip(amount);
+        notifyUpdate(b.getCustomerId(), id, "TIP_REQUESTED", "Optional tip requested · ₹" + amount, amount);
+        return true;
+    }
+
+    @Transactional
+    public boolean answerTip(Long id, Long customer, boolean approve) {
+        Booking b = bookingRepository.lockById(id).orElse(null);
+        if (!canRequestTip(b) || !b.getCustomerId().equals(customer) || b.getRequestedTip() == null
+                || b.getTipApproved() != null) return false;
+        b.setTipApproved(approve);
+        int amount = b.getRequestedTip();
+        if (approve) applyTip(b, amount);
+        driverRepository.findById(b.getDriverId()).ifPresent(d -> notifyUpdate(d.getUserId(), id,
+                approve ? "TIP_APPROVED" : "TIP_DECLINED", approve ? "Tip approved · ₹" + amount : "Tip declined", amount));
+        return true;
+    }
+
+    public void applyTip(Booking b, double amount) {
+        b.setDriverTip(amount);
+        b.setTotalAmount(Objects.requireNonNullElse(b.getTotalAmount(),0.0) + amount);
+        b.setDriverAmount(Objects.requireNonNullElse(b.getDriverAmount(),0.0) + amount);
+        if (b.getFinalFare() != null && b.getFinalFare() > 0) b.setFinalFare(b.getFinalFare() + amount);
+    }
+
+    // Recover missed jobs after restarts using the same atomic claim as timed jobs.
+    @Scheduled(fixedDelay = 10000)
     @Transactional
     public void scanAndDispatchScheduledBookings() {
-        BookingSetting settings = getOrInitSettings();
-        int leadTimeMinutes = settings.getDispatchLeadTimeMinutes() != null ? settings.getDispatchLeadTimeMinutes() : 30;
-        LocalDateTime threshold = LocalDateTime.now().plusMinutes(leadTimeMinutes);
-
-        List<Booking> scheduledToDispatch = bookingRepository.findAllByStatusAndScheduledPickupAtLessThanEqual("SCHEDULED", threshold);
-        if (!scheduledToDispatch.isEmpty()) {
-            log.info("Found {} scheduled bookings ready for dispatch (lead time: {} mins)", scheduledToDispatch.size(), leadTimeMinutes);
-            for (Booking b : scheduledToDispatch) {
-                // Multi-Instance Concurrency Safety: Atomic conditional update
-                int transitioned = bookingRepository.transitionStatusIfMatches(b.getId(), "SEARCHING_DRIVER", "SCHEDULED");
-                if (transitioned > 0) {
-                    recordEventHistory(b.getId(), "SCHEDULED", "SEARCHING_DRIVER", null, "SYSTEM", "Scheduled pickup lead time reached");
-                    startAutoAssignmentProcess(b.getId());
-                } else {
-                    log.info("Scheduled booking ID {} was already claimed by another instance", b.getId());
-                }
-            }
+        for (Booking b : bookingRepository.findAllByStatusAndScheduledPickupAtLessThanEqual("SCHEDULED", LocalDateTime.now())) {
+            dispatchScheduledBookingWithDriverAlerts(b.getId(), 0);
         }
     }
 
@@ -438,9 +537,10 @@ public class BookingAssignmentService {
                                                           ProductAvailabilityStrategy strategy) {
 
         List<CandidateWrapper> candidates = new ArrayList<>();
-        LocalDateTime staleThreshold = LocalDateTime.now().minusSeconds(settings.getMaxLocationAgeSeconds());
+        LocalDateTime staleThreshold = LocalDateTime.now().minusSeconds(Objects.requireNonNullElse(settings.getMaxLocationAgeSeconds(), 300));
 
-        String requestedVehicleType = getRequestedVehicleType(booking != null ? booking.getProductId() : null);
+        Product product = booking.getProductId() == null ? null : productRepository.findById(booking.getProductId()).orElse(null);
+        var options = vehicleCatalog.active();
 
         // 1. Search Drivers with Full Eligibility Verification
         List<Driver> activeDrivers = driverRepository.findAllByStatus("ACTIVE");
@@ -450,12 +550,11 @@ public class BookingAssignmentService {
                 // Must be online
                 if (Boolean.TRUE.equals(d.getIsOnline())) {
                     // Vehicle type matching
-                    if (isVehicleTypeMatch(d.getSelectedVehicleType(), requestedVehicleType)) {
-                        // Location freshness: active online drivers are always eligible regardless of location age
-                        if (Boolean.TRUE.equals(d.getIsOnline()) || d.getLocationUpdatedAt() == null || d.getLocationUpdatedAt().isAfter(staleThreshold)) {
+                    if (VehicleCatalog.eligible(options, d, product, booking.getVehicleModelId(), booking.getVehicleSubModelId())) {
+                        if (d.getLocationUpdatedAt() != null && !d.getLocationUpdatedAt().isBefore(staleThreshold)) {
                             // Check conflicting active booking
                             boolean hasActiveRide = bookingRepository.existsByDriverIdAndStatusIn(
-                                    d.getId(), List.of("ASSIGNED", "DRIVER_ON_THE_WAY", "ARRIVED", "STARTED", "IN_PROGRESS")
+                                    d.getId(), List.of("ASSIGNED", "ACCEPTED", "DRIVER_ON_THE_WAY", "ARRIVED", "STARTED", "IN_PROGRESS")
                             );
                             if (!hasActiveRide) {
                                 // Check if already rejected in this dispatch round
@@ -482,6 +581,8 @@ public class BookingAssignmentService {
         // 2. Search Contractors
         List<Contractor> activeContractors = contractorRepository.findAllByStatus("ACTIVE");
         for (Contractor c : activeContractors) {
+            if (booking.getVehicleModelId() != null || List.of("HEAVY_EQUIPMENT","LOCAL_RIDE","RENTAL","OUTSTATION")
+                    .contains(Objects.toString(booking.getBookingType(),""))) continue;
             if (c.getLatitude() != null && c.getLongitude() != null) {
                 if (c.getLocationUpdatedAt() == null || c.getLocationUpdatedAt().isAfter(staleThreshold)) {
                     List<BookingAssignment> prior = bookingAssignmentRepository.findAllByBookingIdAndCandidateTypeAndCandidateId(booking.getId(), "CONTRACTOR", c.getId());
@@ -554,100 +655,18 @@ public class BookingAssignmentService {
 
     @Transactional
     public void dispatchScheduledBookingWithDriverAlerts(Long bookingId, int leadMinutes) {
-        log.info("Dispatching scheduled booking ID {} with leadMinutes {}", bookingId, leadMinutes);
         Booking booking = bookingRepository.findById(bookingId).orElse(null);
-        if (booking == null) {
-            log.warn("Scheduled booking ID {} not found", bookingId);
-            return;
-        }
-
-        if (!"SCHEDULED".equalsIgnoreCase(booking.getStatus())) {
-            log.info("Booking ID {} is not in SCHEDULED status (Current: {}). Skipping scheduled dispatch.", bookingId, booking.getStatus());
-            return;
-        }
-
+        if (booking == null || !"SCHEDULED".equals(booking.getStatus())
+                || booking.getScheduledPickupAt() == null
+                || booking.getScheduledPickupAt().isAfter(LocalDateTime.now())) return;
+        if (bookingRepository.transitionStatusIfMatches(bookingId, "SEARCHING_DRIVER", "SCHEDULED") != 1) return;
         booking.setStatus("SEARCHING_DRIVER");
-        bookingRepository.save(booking);
-
-        recordEventHistory(bookingId, "SCHEDULED", "SEARCHING_DRIVER", booking.getCustomerId(), "SYSTEM",
-                "Quartz scheduled dispatch triggered " + leadMinutes + " mins prior to pickup");
-
-        // Broadcast to customer so UI transitions live
-        webSocketNotificationService.sendBookingLifecycleEvent(bookingId, "SEARCHING_DRIVER", Map.of(
-                "bookingId", bookingId,
-                "status", "SEARCHING_DRIVER",
-                "message", "Searching nearby drivers for your scheduled ride..."
-        ));
-
-        // Intimate nearby drivers via WebSocket and FCM Push Notification
-        double pickupLat = booking.getPickupLatitude() != null ? booking.getPickupLatitude() : 0.0;
-        double pickupLng = booking.getPickupLongitude() != null ? booking.getPickupLongitude() : 0.0;
-        if ((pickupLat == 0.0 || pickupLng == 0.0) && booking.getPickupAddressId() != null) {
-            Address pickupAddr = addressRepository.findById(booking.getPickupAddressId()).orElse(null);
-            if (pickupAddr != null && pickupAddr.getLatitude() != null && pickupAddr.getLongitude() != null) {
-                pickupLat = pickupAddr.getLatitude();
-                pickupLng = pickupAddr.getLongitude();
-            }
-        }
-
-        String targetVehicle = null;
-        if (booking.getProductId() != null) {
-            Product p = productRepository.findById(booking.getProductId()).orElse(null);
-            if (p != null) {
-                targetVehicle = (p.getCategory() != null && !p.getCategory().trim().isEmpty() && !"RIDE".equalsIgnoreCase(p.getCategory()))
-                        ? p.getCategory() : (p.getName() != null ? p.getName() : p.getProductType());
-            }
-        }
-
-        String pickupLocation = booking.getPickupAddressText() != null ? booking.getPickupAddressText() : "Nearby";
-        String dropLocation = booking.getDestinationAddressText() != null ? booking.getDestinationAddressText() : "";
-        Double totalFare = booking.getTotalAmount() != null ? booking.getTotalAmount() : booking.getEstimatedFare();
-
-        List<Driver> activeDrivers = driverRepository.findAllByStatus("ACTIVE");
-        int intimatedCount = 0;
-
-        for (Driver d : activeDrivers) {
-            if (!Boolean.TRUE.equals(d.getIsOnline())) continue;
-            if (d.getLatitude() == null || d.getLongitude() == null) continue;
-
-            if (isVehicleTypeMatch(d.getSelectedVehicleType(), targetVehicle)) {
-                double dist = HaversineDistanceUtil.calculateDistanceKm(pickupLat, pickupLng, d.getLatitude(), d.getLongitude());
-                if (dist <= 15.0) {
-                    Map<String, Object> alert = new HashMap<>();
-                    alert.put("bookingId", booking.getId());
-                    alert.put("bookingNumber", booking.getBookingNumber());
-                    alert.put("pickupLocation", pickupLocation);
-                    alert.put("dropLocation", dropLocation);
-                    alert.put("scheduledPickupAt", booking.getScheduledPickupAt() != null ? booking.getScheduledPickupAt().toString() : "");
-                    alert.put("leadMinutes", leadMinutes);
-                    alert.put("distanceKm", Math.round(dist * 10.0) / 10.0);
-                    alert.put("totalAmount", totalFare != null ? totalFare : 0.0);
-                    alert.put("vehicleType", targetVehicle != null ? targetVehicle : "");
-                    alert.put("message", "⏰ Scheduled Ride Alert: Pickup in " + leadMinutes + " mins!");
-
-                    // 1. WebSocket alert to driver
-                    webSocketNotificationService.sendScheduledRideAlertToDriver(d.getUserId(), alert);
-
-                    // 2. FCM Push Notification
-                    Map<String, String> fcmData = new HashMap<>();
-                    fcmData.put("bookingId", String.valueOf(booking.getId()));
-                    fcmData.put("bookingNumber", booking.getBookingNumber() != null ? booking.getBookingNumber() : "");
-                    fcmData.put("type", "SCHEDULED_RIDE_ALERT");
-                    fcmNotificationService.sendNotificationToUser(
-                            d.getUserId(),
-                            "⏰ Scheduled Ride in " + leadMinutes + " Mins!",
-                            "Pickup at " + pickupLocation + " • ₹" + (totalFare != null ? totalFare : "0"),
-                            fcmData
-                    );
-
-                    intimatedCount++;
-                }
-            }
-        }
-        log.info("Intimated {} active nearby drivers for scheduled booking ID {}", intimatedCount, bookingId);
-
-        // Start auto assignment dispatch
-        startAutoAssignmentProcess(booking.getId());
+        recordEventHistory(bookingId, "SCHEDULED", "SEARCHING_DRIVER", booking.getCustomerId(),
+                "SYSTEM", "Scheduled pickup time reached");
+        webSocketNotificationService.sendBookingLifecycleEvent(bookingId, "SEARCHING_DRIVER",
+                Map.of("bookingId", bookingId, "status", "SEARCHING_DRIVER"));
+        // Only eligible drivers should receive offers through the regular assignment engine.
+        startAutoAssignmentProcess(bookingId);
     }
 
     private static boolean isMachineryGroup(String type) {

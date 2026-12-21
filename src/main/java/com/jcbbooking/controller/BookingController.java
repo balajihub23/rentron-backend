@@ -29,6 +29,7 @@ import java.util.*;
 @RequiredArgsConstructor
 @Slf4j
 public class BookingController {
+    private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
     private final BookingRepository bookingRepository;
     private final CartRepository cartRepository;
@@ -45,6 +46,32 @@ public class BookingController {
     private final com.jcbbooking.service.FcmNotificationService fcmNotificationService;
     private final com.jcbbooking.service.scheduler.BookingSchedulerService bookingSchedulerService;
     private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @GetMapping("/unmatched")
+    public ResponseEntity<?> unmatched(@AuthenticationPrincipal CustomUserDetails user) {
+        if (user == null || user.getUser() == null || user.getUser().getRole() != Role.ADMIN)
+            return ResponseEntity.status(403).build();
+        return ResponseEntity.ok(bookingRepository.findAllByStatus("NO_DRIVER_AVAILABLE").stream()
+                .map(b -> Map.of("id", b.getId(), "reference", java.util.Objects.toString(b.getBookingNumber(), b.getId().toString())))
+                .toList());
+    }
+
+    @PostMapping("/{id}/retry")
+    @Transactional
+    public ResponseEntity<?> retry(@PathVariable Long id, @RequestParam(defaultValue="0") int tip,
+            @AuthenticationPrincipal CustomUserDetails user) {
+        Booking b = bookingRepository.lockById(id).orElse(null);
+        if (user == null || b == null || !user.getId().equals(b.getCustomerId())) return ResponseEntity.status(403).build();
+        if (!"NO_DRIVER_AVAILABLE".equals(b.getStatus()) || b.getDriverId() != null || tip < 0 || tip > 10000)
+            return ResponseEntity.status(409).build();
+        if (tip > 0 && (b.getDriverTip() == null || b.getDriverTip() == 0)) bookingAssignmentService.applyTip(b, tip);
+        b.setStatus("SEARCHING_DRIVER");
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+            new org.springframework.transaction.support.TransactionSynchronization() {
+                @Override public void afterCommit() { bookingAssignmentService.startAutoAssignmentProcess(id); }
+            });
+        return ResponseEntity.ok(Map.of("success",true));
+    }
 
     @GetMapping
     public ResponseEntity<ApiResponse<List<Booking>>> getBookings(@AuthenticationPrincipal CustomUserDetails userDetails) {
@@ -177,6 +204,24 @@ public class BookingController {
             return ResponseEntity.badRequest().body(ApiResponse.error("Invalid vehicle/product ID: " + bookingRequest.getProductId()));
         }
 
+        if (Boolean.FALSE.equals(product.getActive())) return ResponseEntity.badRequest().body(ApiResponse.error("Product is inactive"));
+        bookingRequest.setDriverId(null);
+        bookingRequest.setContractorId(null);
+        if ("HEAVY_EQUIPMENT".equalsIgnoreCase(bookingRequest.getBookingType())) {
+            Double hours = bookingRequest.getDurationHours();
+            if (hours == null || !Double.isFinite(hours) || hours <= 0)
+                return ResponseEntity.badRequest().body(ApiResponse.error("Work duration is required"));
+            bookingRequest.setDistanceKm(0.0);
+        }
+        if (bookingRequest.getVehicleModelId() != null || bookingRequest.getVehicleSubModelId() != null) {
+            var match = vehicleCatalog.active().stream().filter(o -> o.model() != null
+                    && o.model().equals(bookingRequest.getVehicleModelId())
+                    && (bookingRequest.getVehicleSubModelId() == null || bookingRequest.getVehicleSubModelId().equals(o.sub()))
+                    && o.supports(product)).findFirst();
+            if (match.isEmpty()) return ResponseEntity.badRequest().body(ApiResponse.error("Vehicle selection is no longer available"));
+            bookingRequest.setVehicleTypeId(match.get().type());
+        }
+
         // Idempotency Validation (Task 5)
         if (bookingRequest.getIdempotencyKey() != null && !bookingRequest.getIdempotencyKey().trim().isEmpty()) {
             Optional<Booking> existing = bookingRepository.findByIdempotencyKey(bookingRequest.getIdempotencyKey().trim());
@@ -197,21 +242,52 @@ public class BookingController {
             bookingRequest.setBookingType("LOCAL");
         }
 
-        // Validate Scheduled Pickup Date
-        if ("SCHEDULED".equalsIgnoreCase(bType)) {
-            if (bookingRequest.getScheduledPickupAt() != null && bookingRequest.getScheduledPickupAt().isBefore(LocalDateTime.now())) {
-                return ResponseEntity.badRequest().body(ApiResponse.error("Scheduled pickup time cannot be in the past"));
+        LocalDateTime pickup = bookingRequest.getScheduledPickupAt();
+        if (("SCHEDULED".equalsIgnoreCase(bType) && pickup == null)
+                || (pickup != null && !pickup.isAfter(LocalDateTime.now()))) {
+            return ResponseEntity.badRequest().body(ApiResponse.error("Choose a future pickup time"));
+        }
+        if ("OUTSTATION".equalsIgnoreCase(bType) && "ROUND_TRIP".equalsIgnoreCase(bookingRequest.getOutstationTripType())
+                && (bookingRequest.getReturnAt() == null || !bookingRequest.getReturnAt().isAfter(
+                        pickup == null ? LocalDateTime.now() : pickup))) {
+            return ResponseEntity.badRequest().body(ApiResponse.error("Return must be after pickup"));
+        }
+        if ("RENTAL".equalsIgnoreCase(bType) && bookingRequest.getRentalPackageId() != null) {
+            var pkg = rentalPackageRepository.findById(bookingRequest.getRentalPackageId()).orElse(null);
+            if (pkg == null || !Boolean.TRUE.equals(pkg.getActive())) {
+                return ResponseEntity.badRequest().body(ApiResponse.error("Rental package unavailable"));
             }
+            bookingRequest.setRentalPackage(pkg.getName());
+            bookingRequest.setDurationHours(pkg.getIncludedHours());
+            bookingRequest.setDistanceKm(pkg.getIncludedKm());
         }
 
-        // Validate Round-trip return time
-        if ("OUTSTATION".equalsIgnoreCase(bType) && "ROUND_TRIP".equalsIgnoreCase(bookingRequest.getOutstationTripType())) {
-            if (bookingRequest.getReturnAt() != null && bookingRequest.getScheduledPickupAt() != null
-                    && bookingRequest.getReturnAt().isBefore(bookingRequest.getScheduledPickupAt())) {
-                return ResponseEntity.badRequest().body(ApiResponse.error("Return time cannot be before pickup time for round-trip"));
-            }
+        if ("OUTSTATION".equalsIgnoreCase(bType) && bookingRequest.getPickupLatitude() != null
+                && bookingRequest.getPickupLongitude() != null && bookingRequest.getDropLatitude() != null
+                && bookingRequest.getDropLongitude() != null) {
+            // Recompute using the same one-way distance as the quote. Pricing doubles it for returns.
+            Double duration = bookingRequest.getReturnAt() != null && pickup != null
+                    ? java.time.Duration.between(pickup, bookingRequest.getReturnAt()).toMinutes() / 60.0 : null;
+            QuotationResponse quote = pricingService.generateAuthoritativeQuotation(QuotationRequest.builder()
+                    .bookingType(bType).productId(bookingRequest.getProductId())
+                    .pickupLatitude(bookingRequest.getPickupLatitude()).pickupLongitude(bookingRequest.getPickupLongitude())
+                    .dropLatitude(bookingRequest.getDropLatitude()).dropLongitude(bookingRequest.getDropLongitude())
+                    .outstationTripType(bookingRequest.getOutstationTripType()).durationHours(duration)
+                    .scheduledPickupAt(pickup).returnAt(bookingRequest.getReturnAt()).build());
+            bookingRequest.setDistanceKm(quote.getEstimatedDistanceKm());
+            bookingRequest.setDurationHours(quote.getEstimatedDurationHours());
         }
 
+        if ("LOCAL_RIDE".equalsIgnoreCase(bType) && bookingRequest.getPickupLatitude() != null
+                && bookingRequest.getPickupLongitude() != null && bookingRequest.getDropLatitude() != null
+                && bookingRequest.getDropLongitude() != null) {
+            var quote = pricingService.generateAuthoritativeQuotation(QuotationRequest.builder()
+                    .bookingType(bType).productId(product.getId())
+                    .pickupLatitude(bookingRequest.getPickupLatitude()).pickupLongitude(bookingRequest.getPickupLongitude())
+                    .dropLatitude(bookingRequest.getDropLatitude()).dropLongitude(bookingRequest.getDropLongitude()).build());
+            bookingRequest.setDistanceKm(quote.getEstimatedDistanceKm());
+            bookingRequest.setDurationHours(quote.getEstimatedDurationHours());
+        }
         // Authoritative Server-Side Price Calculation & Snapshot
         Map<String, Object> pricingCalc = pricingService.calculatePriceAdvanced(
                 bookingRequest.getProductId(),
@@ -232,9 +308,14 @@ public class BookingController {
         bookingRequest.setBookingFee((Double) pricingCalc.getOrDefault("bookingFee", 0.0));
         bookingRequest.setTaxAmount((Double) pricingCalc.getOrDefault("taxAmount", 0.0));
         double totalCalculated = (Double) pricingCalc.getOrDefault("totalAmount", 0.0);
-        if (totalCalculated <= 0 && bookingRequest.getEstimatedFare() != null && bookingRequest.getEstimatedFare() > 0) {
-            totalCalculated = bookingRequest.getEstimatedFare();
-        }
+        if (!Double.isFinite(totalCalculated) || totalCalculated <= 0)
+            return ResponseEntity.badRequest().body(ApiResponse.error("Pricing is unavailable for this vehicle"));
+        if (bookingRequest.getEstimatedFare() != null && bookingRequest.getEstimatedFare() > 0
+                && Math.abs(bookingRequest.getEstimatedFare() - totalCalculated) > 0.01)
+            return ResponseEntity.status(409).body(ApiResponse.error("Fare changed. Please refresh the estimate."));
+        bookingRequest.setRequestedTip(null);
+        bookingRequest.setTipApproved(null);
+        bookingRequest.setDriverTip(0.0);
         bookingRequest.setTotalAmount(totalCalculated);
         bookingRequest.setEstimatedFare(totalCalculated);
 
@@ -255,18 +336,13 @@ public class BookingController {
         bookingRequest.setOtp(plainOtp);
         bookingRequest.setRideStartOtpHash(hashOtp(plainOtp));
         bookingRequest.setOtpGeneratedAt(LocalDateTime.now());
-        bookingRequest.setOtpExpiresAt(LocalDateTime.now().plusHours(24));
+        bookingRequest.setOtpExpiresAt((pickup != null ? pickup : LocalDateTime.now()).plusHours(24));
         bookingRequest.setOtpAttempts(0);
         bookingRequest.setOtpMaxAttempts(5);
 
-        // State Machine Initial Status: Customer starts at SEARCHING_DRIVER (Figma Screen 3)
-        // If booking is scheduled for the future (more than 5 minutes from now), status is SCHEDULED
-        boolean isScheduledForFuture = bookingRequest.getScheduledPickupAt() != null
-                && bookingRequest.getScheduledPickupAt().isAfter(LocalDateTime.now().plusMinutes(5));
-
-        if ("SCHEDULED".equalsIgnoreCase(bookingRequest.getBookingType()) || isScheduledForFuture) {
+        // Scheduling is independent of the pricing model.
+        if (pickup != null) {
             bookingRequest.setStatus("SCHEDULED");
-            bookingRequest.setBookingType("SCHEDULED");
             if (bookingRequest.getPaymentStatus() == null) {
                 bookingRequest.setPaymentStatus("PENDING");
             }
@@ -300,9 +376,15 @@ public class BookingController {
 
         // Trigger Auto-Assignment Engine for driver search ONLY for immediate rides
         if ("SEARCHING_DRIVER".equalsIgnoreCase(savedBooking.getStatus())) {
-            bookingAssignmentService.startAutoAssignmentProcess(savedBooking.getId());
+            // An async worker must be able to read the newly inserted booking.
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override public void afterCommit() {
+                            bookingAssignmentService.startAutoAssignmentProcess(savedBooking.getId());
+                        }
+                    });
         } else if ("SCHEDULED".equalsIgnoreCase(savedBooking.getStatus())) {
-            bookingSchedulerService.scheduleScheduledBookingDispatch(savedBooking, 15);
+            bookingSchedulerService.scheduleScheduledBookingDispatch(savedBooking, 0);
         }
 
         log.info("Booking created successfully. ID: {}, Number: {}, Status: {}, Payment: {}",
@@ -377,7 +459,7 @@ public class BookingController {
             }
         }
 
-        Booking booking = bookingRepository.findById(id).orElse(null);
+        Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null) {
             return ResponseEntity.notFound().build();
         }
@@ -420,43 +502,25 @@ public class BookingController {
             }
         }
 
-        booking.setDriverId(targetDriverId);
-        booking.setContractorId(targetContractorId);
-        if (targetDriverId != null) {
-            booking.setStatus("ASSIGNED");
+        if (driver == null || driver.getUserId() == null || !Boolean.TRUE.equals(driver.getIsOnline())
+                || !"ACTIVE".equalsIgnoreCase(driver.getStatus()) || booking.getDriverId() != null
+                || !List.of("SEARCHING_DRIVER","PENDING","CONFIRMED","NO_DRIVER_AVAILABLE").contains(currentStatus)
+                || !com.jcbbooking.service.VehicleCatalog.eligible(vehicleCatalog.active(),driver,
+                    productRepository.findById(booking.getProductId()).orElse(null),booking.getVehicleModelId(),booking.getVehicleSubModelId()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Choose an eligible online driver for an unassigned request"));
+        for (BookingAssignment previous : bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(id)) {
+            if ("OFFERED".equals(previous.getStatus())) previous.setStatus("EXPIRED");
         }
-        Booking saved = bookingRepository.save(booking);
-
-        // Invalidate active offers on this booking
-        List<BookingAssignment> activeOffers = bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(id);
-        for (BookingAssignment ba : activeOffers) {
-            if ("OFFERED".equalsIgnoreCase(ba.getStatus())) {
-                ba.setStatus("EXPIRED");
-                ba.setRespondedAt(LocalDateTime.now());
-                bookingAssignmentRepository.save(ba);
-            }
-        }
-
-        // Record audit history
-        recordHistory(id, currentStatus, saved.getStatus(), userDetails.getId(), "ADMIN", 
-                "Manual assignment by Admin: Driver " + targetDriverId + ", Contractor " + targetContractorId);
-
-        // WebSocket notification
-        Map<String, Object> wsPayload = new HashMap<>();
-        wsPayload.put("bookingId", id);
-        wsPayload.put("status", saved.getStatus());
-        wsPayload.put("driverId", targetDriverId);
-        wsPayload.put("contractorId", targetContractorId);
-        webSocketNotificationService.sendBookingLifecycleEvent(id, "DRIVER_ASSIGNED", wsPayload);
-
-        // Push notification to driver if assigned
-        if (driver != null && driver.getUserId() != null) {
-            try {
-                fcmNotificationService.sendBookingAssignedPush(driver.getUserId(), id, saved.getBookingNumber());
-            } catch (Exception ignored) {}
-        }
-
-        return ResponseEntity.ok(ApiResponse.success("Driver assigned successfully to booking", saved));
+        booking.setStatus("SEARCHING_DRIVER");
+        recordHistory(id,currentStatus,booking.getStatus(),userDetails.getId(),"ADMIN","Offer sent to driver " + driver.getId());
+        Driver recipient = driver;
+        org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+            new org.springframework.transaction.support.TransactionSynchronization() {
+                @Override public void afterCommit() {
+                    bookingAssignmentService.offerFromAdmin(booking,recipient);
+                }
+            });
+        return ResponseEntity.ok(ApiResponse.success("Offer sent. Awaiting driver acceptance", booking));
     }
 
     /**
@@ -500,22 +564,31 @@ public class BookingController {
     /**
      * Customer Driver Tip
      */
+    @PostMapping("/{id}/tip-response")
+    public ResponseEntity<?> answerTip(@PathVariable Long id, @RequestParam boolean approve,
+            @AuthenticationPrincipal CustomUserDetails userDetails) {
+        if (userDetails == null || !bookingAssignmentService.answerTip(id, userDetails.getId(), approve))
+            return ResponseEntity.status(409).build();
+        return ResponseEntity.ok(java.util.Map.of("success",true));
+    }
+
     @PostMapping("/{id}/tip")
     @Transactional
     public ResponseEntity<ApiResponse<Booking>> addDriverTip(
             @PathVariable Long id,
             @RequestParam Double amount,
             @AuthenticationPrincipal CustomUserDetails userDetails) {
-        log.info("REST request to add tip of ₹{} to booking ID {}", amount, id);
-        Booking booking = bookingRepository.findById(id).orElse(null);
-        if (booking == null) {
-            return ResponseEntity.notFound().build();
-        }
-
-        double tip = (amount != null && amount > 0) ? amount : 0.0;
-        booking.setDriverTip(tip);
-        double prevTotal = (booking.getTotalAmount() != null) ? booking.getTotalAmount() : 0.0;
-        booking.setTotalAmount(prevTotal + tip);
+        Booking booking = bookingRepository.lockById(id).orElse(null);
+        if (booking == null) return ResponseEntity.notFound().build();
+        if (userDetails == null || !userDetails.getId().equals(booking.getCustomerId()))
+            return ResponseEntity.status(403).build();
+        if (amount == null || !Double.isFinite(amount) || amount <= 0 || amount > 10000
+                || "PAID".equalsIgnoreCase(booking.getPaymentStatus()) || booking.getRequestedTip() != null
+                || booking.getDriverTip() != null && booking.getDriverTip() > 0)
+            return ResponseEntity.status(409).build();
+        bookingAssignmentService.applyTip(booking, amount);
+        if (booking.getDriverId() != null) driverRepository.findById(booking.getDriverId()).ifPresent(d ->
+            bookingAssignmentService.notifyUpdate(d.getUserId(), id, "TIP_APPROVED", "Customer added ₹" + amount, amount.intValue()));
 
         Booking saved = bookingRepository.save(booking);
         return ResponseEntity.ok(ApiResponse.success("Driver tip added successfully", saved));
@@ -633,6 +706,10 @@ public class BookingController {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(ApiResponse.error("Cannot change status of a terminal " + currentStatus + " booking"));
         }
 
+        if (("ASSIGNED".equals(newStatus) || "CONFIRMED".equals(newStatus)) && booking.getDriverId() == null)
+            return ResponseEntity.status(409).body(ApiResponse.error("Awaiting acceptance of a driver offer"));
+        if ("SCHEDULED".equals(currentStatus) && !"CANCELLED".equals(newStatus))
+            return ResponseEntity.status(409).body(ApiResponse.error("Scheduled requests are dispatched at pickup time"));
         // Strict Server-Enforced State Machine (Task 6)
         boolean validTransition = false;
         switch (currentStatus) {
@@ -792,10 +869,10 @@ public class BookingController {
 
         // Check if scheduled ride live tracking is active
         boolean isScheduledFuture = booking.getScheduledPickupAt() != null
-                && booking.getScheduledPickupAt().isAfter(LocalDateTime.now().plusMinutes(30));
+                && booking.getScheduledPickupAt().isAfter(LocalDateTime.now());
         tracking.put("liveTrackingEnabled", !isScheduledFuture);
         if (isScheduledFuture) {
-            tracking.put("scheduledNotice", "Driver live tracking will be enabled on your scheduled date (10-15 min before pickup).");
+            tracking.put("scheduledNotice", "Driver search starts at the scheduled pickup time.");
         }
 
         if (booking.getDriverId() != null) {

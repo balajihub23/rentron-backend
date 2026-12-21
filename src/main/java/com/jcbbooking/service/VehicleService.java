@@ -299,6 +299,9 @@ public class VehicleService {
             driver = driverRepository.findByUserId(effectiveUserId).orElse(null);
         }
         if (driver != null) {
+            driver.setVehicleTypeId(target.getVehicleTypeId());
+            driver.setVehicleModelId(target.getVehicleModelId());
+            driver.setVehicleSubModelId(target.getVehicleSubModelId());
             driver.setSelectedVehicleType(target.getCategory());
             driver.setSelectedMachineryModel(target.getMachineryModel() != null ? target.getMachineryModel() : target.getVehicleName());
             driverRepository.save(driver);
@@ -341,7 +344,12 @@ public class VehicleService {
                 .isVahanSynced(false)
                 .build();
 
-        autoResolveVehicleMasterIds(defaultVehicle);
+        Driver owner = driverId == null ? null : driverRepository.findById(driverId).orElse(null);
+        if (owner != null && owner.getVehicleTypeId() != null) {
+            defaultVehicle.setVehicleTypeId(owner.getVehicleTypeId());
+            defaultVehicle.setVehicleModelId(owner.getVehicleModelId());
+            defaultVehicle.setVehicleSubModelId(owner.getVehicleSubModelId());
+        } else autoResolveVehicleMasterIds(defaultVehicle);
         Vehicle saved = vehicleRepository.save(defaultVehicle);
         log.info("Created blank vehicle record ID {} ({}) for UserId: {} / DriverId: {}", saved.getId(), model, userId, driverId);
         return saved;

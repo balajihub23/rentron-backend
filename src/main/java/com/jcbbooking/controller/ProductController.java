@@ -26,6 +26,14 @@ public class ProductController {
         return ResponseEntity.ok(ApiResponse.success("Products retrieved successfully", productRepository.findAll()));
     }
 
+    @GetMapping("/bookable")
+    public ResponseEntity<ApiResponse<List<Product>>> bookable() {
+        var priced = pricingRepository.findAll().stream().filter(p -> Boolean.TRUE.equals(p.getActive()))
+                .map(p -> p.getProductId()).collect(java.util.stream.Collectors.toSet());
+        return ResponseEntity.ok(ApiResponse.success("Available products", productRepository.findAll().stream()
+                .filter(p -> Boolean.TRUE.equals(p.getActive()) && priced.contains(p.getId())).toList()));
+    }
+
     @GetMapping("/machinery-catalog")
     public ResponseEntity<ApiResponse<List<java.util.Map<String, Object>>>> getMachineryCatalog() {
         log.info("REST request to get dynamic machinery catalog");
@@ -34,12 +42,14 @@ public class ProductController {
                 .filter(p -> "HEAVY_EQUIPMENT".equalsIgnoreCase(p.getProductType())
                         || "JCB".equalsIgnoreCase(p.getProductType())
                         || "MACHINERY".equalsIgnoreCase(p.getProductType())
+                        || "EXCAVATOR".equalsIgnoreCase(p.getProductType()) || "CRANE".equalsIgnoreCase(p.getProductType())
                         || "EQUIPMENT".equalsIgnoreCase(p.getProductType()))
                 .toList();
 
         List<java.util.Map<String, Object>> result = new java.util.ArrayList<>();
         for (Product p : machineryProducts) {
-            com.jcbbooking.model.Pricing pricing = pricingRepository.findByProductId(p.getId()).orElse(null);
+            com.jcbbooking.model.Pricing pricing = pricingRepository.findByProductIdAndActiveTrue(p.getId()).orElse(null);
+            if (pricing == null) continue;
             java.util.Map<String, Object> item = new java.util.HashMap<>();
             item.put("id", p.getCode() != null ? p.getCode().toLowerCase() : String.valueOf(p.getId()));
             item.put("productId", p.getId());
@@ -49,7 +59,7 @@ public class ProductController {
             item.put("type", p.getCategory() != null ? p.getCategory() : "Heavy Equipment");
             item.put("hourlyRate", (pricing != null && pricing.getPerHourPrice() != null && pricing.getPerHourPrice() > 0)
                     ? pricing.getPerHourPrice()
-                    : (pricing != null && pricing.getBasePrice() != null ? pricing.getBasePrice() : 1000.0));
+                    : (pricing != null && pricing.getBasePrice() != null ? pricing.getBasePrice() : 0.0));
             item.put("dailyRate", (pricing != null && pricing.getDailyRate() != null && pricing.getDailyRate() > 0)
                     ? pricing.getDailyRate()
                     : 8000.0);

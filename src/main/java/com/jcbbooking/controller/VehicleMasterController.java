@@ -15,6 +15,7 @@ import java.util.*;
 @CrossOrigin(originPatterns = "*")
 public class VehicleMasterController {
 
+    private final com.jcbbooking.repository.ProductRepository products;
     private final JdbcTemplate jdbcTemplate;
 
     @GetMapping("/catalog")
@@ -50,7 +51,7 @@ public class VehicleMasterController {
 
         response.put("success", true);
         response.put("message", "Catalog retrieved successfully");
-        response.put("data", getFallbackCatalog());
+        response.put("data", List.of());
         return ResponseEntity.ok(response);
     }
 
@@ -111,6 +112,7 @@ public class VehicleMasterController {
         }
     }
 
+    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/types")
     public ResponseEntity<Map<String, Object>> createVehicleType(@RequestBody Map<String, Object> body) {
         Map<String, Object> response = new HashMap<>();
@@ -315,6 +317,7 @@ public class VehicleMasterController {
         }
     }
 
+    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/models")
     public ResponseEntity<Map<String, Object>> createModel(@RequestBody Map<String, Object> body) {
         Map<String, Object> response = new HashMap<>();
@@ -333,8 +336,8 @@ public class VehicleMasterController {
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
 
             jdbcTemplate.update(
-                "INSERT INTO vehicle_models (name, code, description, vehicle_type_id, icon_url, display_order, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
-                name, code, description, vehicleTypeId, iconUrl, displayOrder, active
+                "INSERT INTO vehicle_models (name, code, description, vehicle_type_id, icon_url, display_order, active, booking_product_id, seat_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
+                name, code, description, vehicleTypeId, iconUrl, displayOrder, active, body.get("productId"), body.get("seatCount")
             );
 
             Long newId = jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
@@ -375,8 +378,8 @@ public class VehicleMasterController {
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
 
             jdbcTemplate.update(
-                "UPDATE vehicle_models SET name = ?, code = ?, description = ?, vehicle_type_id = ?, icon_url = ?, display_order = ?, active = ?, updated_at = NOW() WHERE id = ?",
-                name, code, description, vehicleTypeId, iconUrl, displayOrder, active, id
+                "UPDATE vehicle_models SET name = ?, code = ?, description = ?, vehicle_type_id = ?, icon_url = ?, display_order = ?, active = ?, booking_product_id = ?, seat_count = ?, updated_at = NOW() WHERE id = ?",
+                name, code, description, vehicleTypeId, iconUrl, displayOrder, active, body.get("productId"), body.get("seatCount"), id
             );
 
             Map<String, Object> updatedModel = jdbcTemplate.queryForMap(
@@ -540,6 +543,7 @@ public class VehicleMasterController {
         }
     }
 
+    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/sub-models")
     public ResponseEntity<Map<String, Object>> createSubModel(@RequestBody Map<String, Object> body) {
         Map<String, Object> response = new HashMap<>();
@@ -710,6 +714,8 @@ public class VehicleMasterController {
     private Map<String, Object> formatModelRow(Map<String, Object> row) {
         if (row == null) return null;
         Map<String, Object> map = new HashMap<>(row);
+        map.put("productId", map.get("booking_product_id"));
+        map.put("seatCount", map.get("seat_count"));
         Object typeId = map.getOrDefault("vehicle_type_id", map.get("vehicleTypeId"));
         if (typeId != null) {
             map.put("vehicleTypeId", typeId);
@@ -834,10 +840,12 @@ public class VehicleMasterController {
             List<Map<String, Object>> models,
             List<Map<String, Object>> subModels) {
 
+        var activeProducts = products.findAll();
         List<Map<String, Object>> catalog = new ArrayList<>();
 
         for (Map<String, Object> rawType : types) {
-            Map<String, Object> typeMap = new HashMap<>(rawType);
+            Map<String, Object> typeMap = formatTypeRow(rawType);
+            if (!Boolean.TRUE.equals(typeMap.get("active"))) continue;
 
             // Normalize icon key
             if (!typeMap.containsKey("iconUrl") && typeMap.containsKey("icon_url")) {
@@ -858,11 +866,11 @@ public class VehicleMasterController {
             List<Map<String, Object>> matchingModels = new ArrayList<>();
             for (Map<String, Object> rawModel : models) {
                 Object mTypeId = rawModel.getOrDefault("vehicle_type_id", rawModel.get("type_id"));
-                boolean isMatch = (mTypeId != null && mTypeId.toString().equals(String.valueOf(typeId))) ||
-                        (typeName.contains("machinery"));
+                boolean isMatch = mTypeId != null && mTypeId.toString().equals(String.valueOf(typeId));
 
                 if (isMatch) {
-                    Map<String, Object> modelMap = new HashMap<>(rawModel);
+                    Map<String, Object> modelMap = formatModelRow(rawModel);
+                    if (!Boolean.TRUE.equals(modelMap.get("active"))) continue;
                     Object modelId = modelMap.get("id");
 
                     // Find submodels for this model
@@ -870,12 +878,20 @@ public class VehicleMasterController {
                     for (Map<String, Object> rawSub : subModels) {
                         Object subModelId = rawSub.getOrDefault("vehicle_model_id", rawSub.getOrDefault("model_id", rawSub.get("modelId")));
                         if (subModelId != null && subModelId.toString().equals(String.valueOf(modelId))) {
-                            matchingSubModels.add(new HashMap<>(rawSub));
+                            Map<String, Object> child = formatSubModelRow(rawSub);
+                            if (Boolean.TRUE.equals(child.get("active"))) matchingSubModels.add(child);
                         }
                     }
                     if (!matchingSubModels.isEmpty()) {
                         modelMap.put("subModels", matchingSubModels);
                     }
+                    var linked = (Number) modelMap.get("productId");
+                    var option = new com.jcbbooking.service.VehicleCatalog.Option(
+                            Long.valueOf(typeId.toString()), Long.valueOf(modelId.toString()), null,
+                            linked == null ? null : linked.longValue(), typeName, (String) modelMap.get("name"), null,
+                            (String) typeMap.get("code"), (String) modelMap.get("code"));
+                    modelMap.put("eligibleProductIds", activeProducts.stream().filter(option::supports)
+                            .map(com.jcbbooking.model.Product::getId).toList());
                     matchingModels.add(modelMap);
                 }
             }

@@ -47,6 +47,8 @@ public class PricingServiceImpl implements PricingService {
                 .orElseGet(() -> pricingRepository.findByProductId(productId)
                         .orElseThrow(() -> new ResourceNotFoundException("Pricing configuration not found for product: " + productId)));
 
+        if (Boolean.FALSE.equals(product.getActive()) || Boolean.FALSE.equals(pricing.getActive()))
+            throw new IllegalArgumentException("Product or pricing is inactive");
         double dist = (distanceKm != null && distanceKm > 0) ? distanceKm : 0.0;
         double hours = (durationHours != null && durationHours > 0) ? durationHours : 0.0;
         double waitMins = (waitingMinutes != null && waitingMinutes > 0) ? waitingMinutes : 0.0;

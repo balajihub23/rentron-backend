@@ -53,7 +53,13 @@ public class DriverAllocationAndConcurrencyTest {
     private WebSocketNotificationService webSocketNotificationService;
 
     @Mock
+    private com.jcbbooking.service.VehicleCatalog vehicleCatalog;
+
+    @Mock
     private ProductRepository productRepository;
+
+    @Mock
+    private com.jcbbooking.service.FcmNotificationService fcmNotificationService;
 
     @InjectMocks
     private BookingAssignmentService assignmentService;
@@ -218,6 +224,9 @@ public class DriverAllocationAndConcurrencyTest {
 
         boolean acceptedDriver2 = assignmentService.acceptBookingOffer(100L, "DRIVER", 102L, 202L);
         assertFalse(acceptedDriver2);
+        verify(webSocketNotificationService).sendBookingEventToUser(eq(10L), eq("DRIVER_ASSIGNED"), any());
+        verify(fcmNotificationService).sendCustomerAcceptedPush(10L, 100L, "BK-100");
+        verify(fcmNotificationService).sendBookingAssignedPush(201L, 100L, "BK-100");
     }
 
     @Test
@@ -258,20 +267,30 @@ public class DriverAllocationAndConcurrencyTest {
         Booking scheduledBooking = Booking.builder()
                 .id(200L)
                 .status("SCHEDULED")
-                .scheduledPickupAt(LocalDateTime.now().plusMinutes(15)) // within 30 min lead threshold
+                .scheduledPickupAt(LocalDateTime.now().minusSeconds(1))
                 .pickupLatitude(12.9716)
                 .pickupLongitude(77.5946)
                 .build();
 
         when(bookingRepository.findAllByStatusAndScheduledPickupAtLessThanEqual(eq("SCHEDULED"), any()))
                 .thenReturn(List.of(scheduledBooking));
-        when(bookingRepository.transitionStatusIfMatches(200L, "CONFIRMED", "SCHEDULED")).thenReturn(1);
+        when(bookingRepository.transitionStatusIfMatches(200L, "SEARCHING_DRIVER", "SCHEDULED")).thenReturn(1);
         when(bookingRepository.findById(200L)).thenReturn(Optional.of(scheduledBooking));
 
         assignmentService.scanAndDispatchScheduledBookings();
 
         assertTrue(List.of("SEARCHING_DRIVER", "NO_DRIVER_AVAILABLE").contains(scheduledBooking.getStatus()));
-        verify(bookingRepository, atLeastOnce()).save(scheduledBooking);
+        verify(bookingRepository).transitionStatusIfMatches(200L, "SEARCHING_DRIVER", "SCHEDULED");
+    }
+
+    @Test
+    void futureOutstationBookingCannotBeClaimedByEarlyTimer() {
+        Booking future = Booking.builder().id(201L).bookingType("OUTSTATION").status("SCHEDULED")
+                .scheduledPickupAt(LocalDateTime.now().plusMinutes(1)).build();
+        when(bookingRepository.findById(201L)).thenReturn(Optional.of(future));
+        assignmentService.dispatchScheduledBookingWithDriverAlerts(201L, 15);
+        verify(bookingRepository, never()).transitionStatusIfMatches(anyLong(), anyString(), anyString());
+        assertEquals("SCHEDULED", future.getStatus());
     }
 
     @Test
@@ -339,23 +358,120 @@ public class DriverAllocationAndConcurrencyTest {
     @Test
     @DisplayName("17c. Multi-instance scheduled booking claim prevents duplicate dispatch")
     void testMultiInstanceScheduledBookingClaimPreventsDuplicateDispatch() {
-        when(bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")).thenReturn(Optional.of(defaultSettings));
-
         Booking scheduledBooking = Booking.builder()
                 .id(300L)
                 .status("SCHEDULED")
-                .scheduledPickupAt(LocalDateTime.now().plusMinutes(10))
+                .scheduledPickupAt(LocalDateTime.now().minusSeconds(1))
                 .build();
+        when(bookingRepository.findById(300L)).thenReturn(Optional.of(scheduledBooking));
 
         when(bookingRepository.findAllByStatusAndScheduledPickupAtLessThanEqual(eq("SCHEDULED"), any()))
                 .thenReturn(List.of(scheduledBooking));
 
         // Instance 2 loses race condition (transition returns 0)
-        when(bookingRepository.transitionStatusIfMatches(300L, "CONFIRMED", "SCHEDULED")).thenReturn(0);
+        when(bookingRepository.transitionStatusIfMatches(300L, "SEARCHING_DRIVER", "SCHEDULED")).thenReturn(0);
 
         assignmentService.scanAndDispatchScheduledBookings();
 
         // Status transition failed, so auto-assignment must NOT be started
-        verify(bookingRepository, never()).findById(300L);
+        verify(bookingRepository).transitionStatusIfMatches(300L, "SEARCHING_DRIVER", "SCHEDULED");
+        verify(driverRepository, never()).findAllByStatus(anyString());
+        assertEquals("SCHEDULED", scheduledBooking.getStatus());
+    }
+
+    @Test
+    void tipNeedsAssignedDriverAndOwnerAndIsAppliedOnce() {
+        sampleBooking.setDriverId(7L);
+        sampleBooking.setStatus("ASSIGNED");
+        when(bookingRepository.lockById(100L)).thenReturn(Optional.of(sampleBooking));
+        when(driverRepository.findById(7L)).thenReturn(Optional.of(Driver.builder().id(7L).userId(17L).build()));
+        assertFalse(assignmentService.requestTip(100L, 8L, 50));
+        assertFalse(assignmentService.requestTip(100L, 7L, -1));
+        assertTrue(assignmentService.requestTip(100L, 7L, 50));
+        assertFalse(assignmentService.answerTip(100L, 11L, true));
+        assertEquals(450.0, sampleBooking.getTotalAmount());
+        assertTrue(assignmentService.answerTip(100L, 10L, true));
+        assertFalse(assignmentService.answerTip(100L, 10L, true));
+        assertEquals(500.0, sampleBooking.getTotalAmount());
+        verify(webSocketNotificationService).sendBookingEventToUser(eq(10L), eq("TIP_REQUESTED"), anyMap());
+        verify(fcmNotificationService).sendUpdate(eq(17L), anyString(), anyMap());
+    }
+
+    @Test
+    void declinedTipLeavesFareUnchanged() {
+        sampleBooking.setDriverId(7L);
+        sampleBooking.setStatus("ASSIGNED");
+        when(bookingRepository.lockById(100L)).thenReturn(Optional.of(sampleBooking));
+        assertTrue(assignmentService.requestTip(100L, 7L, 20));
+        assertTrue(assignmentService.answerTip(100L, 10L, false));
+        assertFalse(assignmentService.requestTip(100L, 7L, 20));
+        assertEquals(450.0, sampleBooking.getTotalAmount());
+    }
+
+    @Test
+    void exactVariantRequired() {
+        var option = new com.jcbbooking.service.VehicleCatalog.Option(1L,77L,12L,8L,"Car","Prime SUV","Classic","CAR","SUV");
+        var driver = Driver.builder().vehicleTypeId(1L).vehicleModelId(77L).vehicleSubModelId(12L).build();
+        var product = Product.builder().id(8L).active(true).build();
+        assertTrue(com.jcbbooking.service.VehicleCatalog.eligible(List.of(option),driver,product,77L,12L));
+        assertFalse(com.jcbbooking.service.VehicleCatalog.eligible(List.of(option),driver,product,77L,11L));
+    }
+
+    @Test
+    void withdrawalReopensMatchingAndRemovesApprovedRequest() {
+        sampleBooking.setDriverId(7L);
+        sampleBooking.setStatus("ASSIGNED");
+        sampleBooking.setRequestedTip(50);
+        sampleBooking.setTipApproved(true);
+        assignmentService.applyTip(sampleBooking,50);
+        var offer = BookingAssignment.builder().candidateUserId(17L).status("ACCEPTED").build();
+        when(bookingRepository.lockById(100L)).thenReturn(Optional.of(sampleBooking));
+        when(bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")).thenReturn(Optional.of(defaultSettings));
+        when(bookingAssignmentRepository.findFirstByBookingIdAndCandidateTypeAndCandidateIdAndStatus(100L,"DRIVER",7L,"ACCEPTED"))
+                .thenReturn(Optional.of(offer));
+        assertTrue(assignmentService.withdrawBeforePickup(100L,7L,17L));
+        assertEquals(450.0, sampleBooking.getTotalAmount());
+        assertEquals(0.0, sampleBooking.getDriverTip());
+        assertEquals("REJECTED",offer.getStatus());
+        assertNull(sampleBooking.getDriverId());
+        assertEquals("SEARCHING_DRIVER",sampleBooking.getStatus());
+    }
+
+    @Test
+    void rejectionNotifiesCustomerWithoutCancellingSearch() {
+        var offer = BookingAssignment.builder().candidateUserId(17L).status("OFFERED").build();
+        when(bookingRepository.lockById(100L)).thenReturn(Optional.of(sampleBooking));
+        when(bookingAssignmentRepository.findFirstByBookingIdAndCandidateTypeAndCandidateIdAndStatus(100L,"DRIVER",7L,"OFFERED"))
+                .thenReturn(Optional.of(offer));
+        assertFalse(assignmentService.rejectBookingOffer(100L,"DRIVER",7L,18L,"Busy"));
+        assertTrue(assignmentService.rejectBookingOffer(100L,"DRIVER",7L,17L,"Busy"));
+        assertEquals("CONFIRMED", sampleBooking.getStatus());
+        verify(webSocketNotificationService).sendBookingEventToUser(eq(10L), eq("OFFER_REJECTED"), anyMap());
+    }
+
+    @Test
+    void equipmentSearchChecksAllRadiiAndEscalatesOnlyOnce() {
+        sampleBooking.setBookingType("HEAVY_EQUIPMENT");
+        sampleBooking.setStatus("SEARCHING_DRIVER");
+        when(bookingRepository.findById(100L)).thenReturn(Optional.of(sampleBooking));
+        when(bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")).thenReturn(Optional.of(defaultSettings));
+        when(bookingRepository.finishUnmatchedSearch(100L)).thenReturn(1,0);
+        assignmentService.startAutoAssignmentProcess(100L);
+        verify(driverRepository,times(4)).findAllByStatus("ACTIVE");
+        assignmentService.startAutoAssignmentProcess(100L);
+        verify(webSocketNotificationService).sendAdminAssignmentFailedNotification(argThat(m -> Long.valueOf(100).equals(m.get("bookingId"))));
+        verify(webSocketNotificationService).sendBookingEventToUser(eq(10L),eq("NO_DRIVER_AVAILABLE"),anyMap());
+        verify(bookingRepository,never()).deleteById(anyLong());
+    }
+
+    @Test
+    void noEscalationIfDriverWonTheRace() {
+        sampleBooking.setStatus("SEARCHING_DRIVER");
+        when(bookingRepository.findById(100L)).thenReturn(Optional.of(sampleBooking));
+        when(bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")).thenReturn(Optional.of(defaultSettings));
+        when(bookingRepository.finishUnmatchedSearch(100L)).thenReturn(0);
+        assignmentService.startAutoAssignmentProcess(100L);
+        verify(bookingRepository).finishUnmatchedSearch(100L);
+        verify(webSocketNotificationService,never()).sendAdminAssignmentFailedNotification(anyMap());
     }
 }

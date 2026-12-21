@@ -48,7 +48,7 @@ public class FcmNotificationService {
             InputStream serviceAccountStream = null;
             if (firebaseCredentialsJson != null && !firebaseCredentialsJson.trim().isEmpty()) {
                 serviceAccountStream = new ByteArrayInputStream(firebaseCredentialsJson.getBytes(StandardCharsets.UTF_8));
-            } else if (firebaseConfigPath != null && !firebaseConfigPath.trim().isEmpty()) {
+            } else if (firebaseConfigPath != null && new java.io.File(firebaseConfigPath).isFile()) {
                 serviceAccountStream = new FileInputStream(firebaseConfigPath);
             }
 
@@ -84,6 +84,14 @@ public class FcmNotificationService {
         return isInitialized;
     }
 
+    @org.springframework.scheduling.annotation.Async
+    public void sendCustomerAcceptedPush(Long customerId, Long bookingId, String number) {
+        String ref = number != null ? number : bookingId.toString();
+        sendNotificationToUser(customerId, "Driver accepted your booking", "Booking #" + ref + " is confirmed. Tap to track your driver.",
+                Map.of("type", "DRIVER_ASSIGNED", "bookingId", bookingId.toString(), "bookingNumber", ref));
+    }
+
+    @org.springframework.scheduling.annotation.Async
     public void sendBookingOfferPush(Long userId, Long bookingId, String bookingNumber, String pickupAddress, Double estimatedFare) {
         String title = "New Booking Offer! #" + (bookingNumber != null ? bookingNumber : bookingId);
         String body = "Pickup: " + (pickupAddress != null ? pickupAddress : "Nearby Location") +
@@ -98,6 +106,7 @@ public class FcmNotificationService {
         sendNotificationToUser(userId, title, body, data);
     }
 
+    @org.springframework.scheduling.annotation.Async
     public void sendBookingAssignedPush(Long userId, Long bookingId, String bookingNumber) {
         String title = "Booking Confirmed #" + bookingNumber;
         String body = "You have been assigned to booking #" + bookingNumber + ". Tap to start navigation.";
@@ -120,6 +129,11 @@ public class FcmNotificationService {
         data.put("bookingNumber", bookingNumber != null ? bookingNumber : "");
 
         sendNotificationToUser(userId, title, body, data);
+    }
+
+    @org.springframework.scheduling.annotation.Async
+    public void sendUpdate(Long user, String title, Map<String,String> data) {
+        sendNotificationToUser(user, title, "Booking #" + data.get("bookingId"), data);
     }
 
     public void sendNotificationToUser(Long userId, String title, String body, Map<String, String> data) {
@@ -147,6 +161,11 @@ public class FcmNotificationService {
 
             for (DeviceToken tokenRecord : activeTokens) {
                 String token = tokenRecord.getDeviceToken();
+                if (token.startsWith("fcm_") || token.startsWith("driver-token-")) continue;
+                String platform = tokenRecord.getPlatform();
+                String type = data != null ? data.get("type") : null;
+                if ("WEB_DRIVER".equals(platform) && java.util.Set.of("DRIVER_ASSIGNED","OFFER_REJECTED","NO_DRIVER_AVAILABLE","TIP_REQUESTED").contains(String.valueOf(type))) continue;
+                if ("WEB_CUSTOMER".equals(platform) && ("NEW_BOOKING_OFFER".equals(type) || "BOOKING_ASSIGNED".equals(type) || String.valueOf(type).startsWith("TIP_") && !"TIP_REQUESTED".equals(type))) continue;
                 try {
                     Message message = Message.builder()
                             .setToken(token)
@@ -155,6 +174,11 @@ public class FcmNotificationService {
                                     .setBody(body)
                                     .build())
                             .putAllData(data != null ? data : Map.of())
+                            .setWebpushConfig(WebpushConfig.builder()
+                                    .putHeader("Urgency", "high")
+                                    .putHeader("TTL", "NEW_BOOKING_OFFER".equals(type) ? "30" : "300")
+                                    .build())
+                            .setApnsConfig(ApnsConfig.builder().setAps(Aps.builder().setSound("default").build()).build())
                             .setAndroidConfig(AndroidConfig.builder()
                                     .setPriority(AndroidConfig.Priority.HIGH)
                                     .setNotification(AndroidNotification.builder()
@@ -165,14 +189,14 @@ public class FcmNotificationService {
                             .build();
 
                     String response = FirebaseMessaging.getInstance().send(message);
-                    log.info("FCM push sent successfully to user {} device token {}: message ID {}", userId, token, response);
+                    log.info("FCM push sent successfully to user {} message ID {}", userId, response);
                 } catch (FirebaseMessagingException fme) {
                     MessagingErrorCode code = fme.getMessagingErrorCode();
-                    log.warn("FCM error sending to token {}: {}", token, fme.getMessage());
+                    log.warn("FCM delivery failed for user {}: {}", userId, code);
                     if (code == MessagingErrorCode.UNREGISTERED || code == MessagingErrorCode.INVALID_ARGUMENT) {
                         tokenRecord.setActive(false);
                         deviceTokenRepository.save(tokenRecord);
-                        log.info("Deactivated invalid FCM device token: {}", token);
+                        log.info("Deactivated invalid FCM device token for user {}", userId);
                     }
                 }
             }

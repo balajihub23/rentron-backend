@@ -48,14 +48,7 @@ public class TaskSchedulerBookingSchedulerService implements BookingSchedulerSer
         LocalDateTime dispatchTime = pickupTime.minusMinutes(leadMinutes);
         LocalDateTime now = LocalDateTime.now();
 
-        long delaySeconds = Duration.between(now, dispatchTime).toSeconds();
-        if (delaySeconds < 5) {
-            delaySeconds = 5;
-        }
-
-        log.info("Scheduling dispatch for booking {} in {} seconds (leadMinutes: {})",
-                booking.getId(), delaySeconds, leadMinutes);
-
+        long delayMillis = Math.max(0, Duration.between(now, dispatchTime).toMillis() + 1);
         Long bookingId = booking.getId();
         ScheduledFuture<?> future = executorService.schedule(() -> {
             try {
@@ -66,7 +59,7 @@ public class TaskSchedulerBookingSchedulerService implements BookingSchedulerSer
             } finally {
                 activeTasks.remove(bookingId);
             }
-        }, delaySeconds, TimeUnit.SECONDS);
+        }, delayMillis, TimeUnit.MILLISECONDS);
 
         activeTasks.put(bookingId, future);
     }
@@ -86,7 +79,7 @@ public class TaskSchedulerBookingSchedulerService implements BookingSchedulerSer
             log.info("Fallback scheduler: Scanning for pending SCHEDULED bookings...");
             List<Booking> scheduledBookings = bookingRepository.findAllByStatus("SCHEDULED");
             for (Booking b : scheduledBookings) {
-                scheduleScheduledBookingDispatch(b, 15);
+                scheduleScheduledBookingDispatch(b, 0);
             }
             log.info("Fallback scheduler: Initialized {} scheduled bookings", scheduledBookings.size());
         } catch (Exception e) {

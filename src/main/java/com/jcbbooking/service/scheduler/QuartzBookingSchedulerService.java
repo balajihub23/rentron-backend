@@ -110,7 +110,7 @@ public class QuartzBookingSchedulerService implements BookingSchedulerService {
             log.info("Scanning for pending SCHEDULED bookings to register with Quartz...");
             List<Booking> scheduledBookings = bookingRepository.findAllByStatus("SCHEDULED");
             for (Booking b : scheduledBookings) {
-                scheduleScheduledBookingDispatch(b, 15);
+                scheduleScheduledBookingDispatch(b, 0);
             }
             log.info("Completed Quartz initialization for {} scheduled bookings", scheduledBookings.size());
         } catch (Exception e) {

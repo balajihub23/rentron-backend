@@ -17,6 +17,10 @@ public class Driver {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    private Long vehicleTypeId;
+    private Long vehicleModelId;
+    private Long vehicleSubModelId;
+
     @Column(name = "user_id")
     private Long userId;
 

@@ -27,6 +27,7 @@ import java.util.Optional;
 @RequiredArgsConstructor
 @Slf4j
 public class DriverProfileController {
+    private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
     private final DriverRepository driverRepository;
     private final UserRepository userRepository;
@@ -143,8 +144,20 @@ public class DriverProfileController {
         if (updateRequest.getExperience() != null) existing.setExperience(updateRequest.getExperience());
         if (updateRequest.getOperationType() != null) existing.setOperationType(updateRequest.getOperationType());
         if (updateRequest.getSelectedRole() != null) existing.setSelectedRole(updateRequest.getSelectedRole());
-        if (updateRequest.getSelectedVehicleType() != null) existing.setSelectedVehicleType(updateRequest.getSelectedVehicleType());
-        if (updateRequest.getSelectedMachineryModel() != null) existing.setSelectedMachineryModel(updateRequest.getSelectedMachineryModel());
+        if (updateRequest.getVehicleTypeId() != null) {
+            var option = vehicleCatalog.active().stream().filter(o ->
+                    o.type().equals(updateRequest.getVehicleTypeId())
+                    && java.util.Objects.equals(o.model(), updateRequest.getVehicleModelId())
+                    && java.util.Objects.equals(o.sub(), updateRequest.getVehicleSubModelId())).findFirst();
+            if (option.isEmpty()) return ResponseEntity.badRequest().body(ApiResponse.error("Select an active vehicle model and variant"));
+            var selected = option.get();
+            existing.setVehicleTypeId(selected.type());
+            existing.setVehicleModelId(selected.model());
+            existing.setVehicleSubModelId(selected.sub());
+            existing.setSelectedVehicleType(selected.typeName());
+            existing.setSelectedMachineryModel(selected.subName() != null ? selected.subName() : selected.modelName());
+        } else if (updateRequest.getSelectedVehicleType() != null) existing.setSelectedVehicleType(updateRequest.getSelectedVehicleType());
+        if (updateRequest.getVehicleTypeId() == null && updateRequest.getSelectedMachineryModel() != null) existing.setSelectedMachineryModel(updateRequest.getSelectedMachineryModel());
         if (updateRequest.getCity() != null) existing.setCity(updateRequest.getCity());
         if (updateRequest.getDob() != null) existing.setDob(updateRequest.getDob());
         if (updateRequest.getGender() != null) existing.setGender(updateRequest.getGender());
@@ -335,9 +348,11 @@ public class DriverProfileController {
         List<Map<String, Object>> response = new ArrayList<>();
         java.time.LocalDateTime now = java.time.LocalDateTime.now();
 
+        int timeout = bookingAssignmentService.getOrInitSettings().getAssignmentTimeoutSeconds();
         for (com.jcbbooking.model.BookingAssignment ba : offers) {
-            // Check offer timeout: if offer is older than 60 seconds, mark as expired
-            if (ba.getOfferedAt() != null && ba.getOfferedAt().plusSeconds(60).isBefore(now)) {
+            long remaining = ba.getOfferedAt() == null ? timeout * 1000L :
+                    java.time.Duration.between(now, ba.getOfferedAt().plusSeconds(timeout)).toMillis();
+            if (remaining <= 0) {
                 ba.setStatus("EXPIRED");
                 bookingAssignmentRepository.save(ba);
                 continue;
@@ -367,6 +382,10 @@ public class DriverProfileController {
             map.put("status", ba.getStatus());
             map.put("bookingNumber", b.getBookingNumber());
             map.put("bookingType", b.getBookingType());
+            map.put("expiresInSeconds", (remaining+999)/1000);
+            map.put("workType", b.getWorkType());
+            map.put("durationHours", b.getDurationHours());
+            map.put("driverAmount", b.getDriverAmount());
             map.put("pickupAddress", b.getPickupAddressText());
             map.put("destinationAddress", b.getDestinationAddressText());
             map.put("totalAmount", b.getTotalAmount());
@@ -393,6 +412,26 @@ public class DriverProfileController {
             return ResponseEntity.status(org.springframework.http.HttpStatus.CONFLICT)
                     .body(ApiResponse.error("Offer expired or already assigned to another driver"));
         }
+    }
+
+    @PostMapping("/offers/{bookingId}/tip-request")
+    public ResponseEntity<?> requestTip(@PathVariable Long bookingId, @RequestParam int amount,
+            @AuthenticationPrincipal CustomUserDetails userDetails) {
+        Driver driver = getAuthenticatedDriver(userDetails);
+        if (driver == null || !bookingAssignmentService.requestTip(bookingId, driver.getId(), amount))
+            return ResponseEntity.status(409).build();
+        return ResponseEntity.ok(java.util.Map.of("success",true));
+    }
+
+    @PostMapping("/offers/{bookingId}/withdraw")
+    public ResponseEntity<?> withdraw(@PathVariable Long bookingId, @AuthenticationPrincipal CustomUserDetails userDetails) {
+        Driver driver = getAuthenticatedDriver(userDetails);
+        if (driver == null || !bookingAssignmentService.withdrawBeforePickup(bookingId,driver.getId(),userDetails.getId()))
+            return ResponseEntity.status(409).build();
+        webSocketNotificationService.sendBookingLifecycleEvent(bookingId,"SEARCHING_DRIVER",
+                java.util.Map.of("bookingId",bookingId,"status","SEARCHING_DRIVER"));
+        bookingAssignmentService.startAutoAssignmentProcess(bookingId);
+        return ResponseEntity.ok(java.util.Map.of("success",true));
     }
 
     @PostMapping("/offers/{bookingId}/reject")

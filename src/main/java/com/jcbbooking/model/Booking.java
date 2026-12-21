@@ -14,10 +14,19 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Booking {
+    private String workType;
+    private String landmark;
+    private String contactPhone;
+    private Integer requestedTip;
+    private Boolean tipApproved;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
+
+    private Long vehicleTypeId;
+    private Long vehicleModelId;
+    private Long vehicleSubModelId;
 
     @Column(name = "booking_number", unique = true, nullable = false, length = 50)
     private String bookingNumber;

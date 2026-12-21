@@ -35,8 +35,10 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @Slf4j
 public class DriverController {
+    private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
     private final DriverRepository driverRepository;
+    private final com.jcbbooking.repository.BookingRepository bookingRepository;
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final ContractorRepository contractorRepository;
@@ -337,13 +339,12 @@ public class DriverController {
             @org.springframework.web.bind.annotation.RequestParam(required = false) Long productId) {
 
         double effectiveRadius = (radiusKm != null && radiusKm > 0) ? radiusKm : 10.0;
-        if (radiusKm == null || radiusKm <= 0) {
-            com.jcbbooking.model.BookingSetting setting = bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")
-                    .orElseGet(() -> bookingSettingRepository.findAll().stream().findFirst().orElse(null));
-            if (setting != null && setting.getInitialRadiusKm() != null) {
-                effectiveRadius = setting.getInitialRadiusKm();
-            }
+        var setting = bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS").orElse(null);
+        if ((radiusKm == null || radiusKm <= 0) && setting != null && setting.getInitialRadiusKm() != null) {
+            effectiveRadius = setting.getInitialRadiusKm();
         }
+        int maxAge = setting == null || setting.getMaxLocationAgeSeconds() == null ? 300 : setting.getMaxLocationAgeSeconds();
+        var threshold = java.time.LocalDateTime.now().minusSeconds(maxAge);
 
         log.info("REST request to search nearby drivers lat: {}, lon: {}, radius: {} km, vehicleType: {}, productId: {}",
                 latitude, longitude, effectiveRadius, vehicleType, productId);
@@ -367,19 +368,29 @@ public class DriverController {
         List<Driver> activeDrivers = driverRepository.findAllByStatus("ACTIVE");
         java.util.List<java.util.Map<String, Object>> result = new java.util.ArrayList<>();
 
+        var catalog = vehicleCatalog.active();
+        var products = productRepository.findAll();
         for (Driver d : activeDrivers) {
-            if (!Boolean.TRUE.equals(d.getIsOnline())) {
+            if (d.getLocationUpdatedAt() == null || d.getLocationUpdatedAt().isBefore(threshold)) continue;
+            if (!Boolean.TRUE.equals(d.getIsOnline()) || bookingRepository.existsByDriverIdAndStatusIn(d.getId(),
+                    List.of("ASSIGNED","ACCEPTED","DRIVER_ON_THE_WAY","ARRIVED","STARTED","IN_PROGRESS"))) {
                 continue;
             }
             if (d.getLatitude() != null && d.getLongitude() != null) {
-                if (com.jcbbooking.service.BookingAssignmentService.isVehicleTypeMatch(d.getSelectedVehicleType(), effectiveVehicleType)) {
+                var eligibleProducts = products.stream().filter(p -> com.jcbbooking.service.VehicleCatalog.eligible(
+                        catalog, d, p, null, null)).map(p -> p.getId()).toList();
+                if (productId != null ? eligibleProducts.contains(productId) :
+                        com.jcbbooking.service.BookingAssignmentService.isVehicleTypeMatch(d.getSelectedVehicleType(), effectiveVehicleType)) {
                     double dist = com.jcbbooking.util.HaversineDistanceUtil.calculateDistanceKm(latitude, longitude, d.getLatitude(), d.getLongitude());
                     if (dist <= effectiveRadius) {
                         java.util.Map<String, Object> item = new java.util.HashMap<>();
                         item.put("driverId", d.getId());
                         item.put("userId", d.getUserId());
                         item.put("fullName", d.getFullName());
-                        item.put("phone", d.getPhone());
+                        item.put("eligibleProductIds", eligibleProducts);
+                        var option = catalog.stream().filter(o -> o.matches(d)).findFirst().orElse(null);
+                        item.put("vehicleModelId", option == null ? null : option.model());
+                        item.put("vehicleSubModelId", option == null ? null : option.sub());
                         item.put("rating", d.getRating() != null ? d.getRating() : 4.8);
                         item.put("latitude", d.getLatitude());
                         item.put("longitude", d.getLongitude());

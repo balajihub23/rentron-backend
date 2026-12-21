@@ -104,7 +104,8 @@ public class PaymentController {
             if (booking.getFinalFare() == null || booking.getFinalFare() <= 0.0) {
                 booking.setFinalFare(booking.getTotalAmount());
             }
-        } else if ("SCHEDULED".equalsIgnoreCase(booking.getBookingType())) {
+        } else if ("PENDING".equalsIgnoreCase(booking.getStatus()) && booking.getScheduledPickupAt() != null
+                && booking.getScheduledPickupAt().isAfter(java.time.LocalDateTime.now())) {
             booking.setStatus("SCHEDULED");
         } else if ("PENDING".equalsIgnoreCase(booking.getStatus())) {
             booking.setStatus("CONFIRMED");

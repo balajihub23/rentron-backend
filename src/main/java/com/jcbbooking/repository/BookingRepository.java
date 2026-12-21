@@ -9,6 +9,14 @@ import java.util.Optional;
 
 @Repository
 public interface BookingRepository extends JpaRepository<Booking, Long> {
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select b from Booking b where b.id = ?1")
+    java.util.Optional<Booking> lockById(Long id);
+
+    @org.springframework.transaction.annotation.Transactional
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.data.jpa.repository.Query("update Booking b set b.status='NO_DRIVER_AVAILABLE' where b.id=?1 and b.status='SEARCHING_DRIVER' and b.driverId is null")
+    int finishUnmatchedSearch(Long id);
     List<Booking> findAllByCustomerId(Long customerId);
     List<Booking> findAllByCustomerIdOrderByCreatedAtDesc(Long customerId);
     List<Booking> findAllByContractorId(Long contractorId);

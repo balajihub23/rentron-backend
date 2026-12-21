@@ -285,4 +285,13 @@ public class PricingEngineAndQuotationTest {
 
         assertThrows(IllegalArgumentException.class, () -> pricingService.generateAuthoritativeQuotation(req));
     }
+
+    @Test
+    void inactiveEquipmentPriceDoesNotProduceAQuote() {
+        testJcbPricing.setActive(false);
+        when(productRepository.findById(2L)).thenReturn(Optional.of(testJcbProduct));
+        when(pricingRepository.findByProductId(2L)).thenReturn(Optional.of(testJcbPricing));
+        assertThrows(IllegalArgumentException.class, () -> pricingService.generateAuthoritativeQuotation(
+                QuotationRequest.builder().productId(2L).bookingType("HEAVY_EQUIPMENT").durationHours(6.0).build()));
+    }
 }
