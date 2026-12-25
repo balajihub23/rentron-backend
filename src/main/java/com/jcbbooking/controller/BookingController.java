@@ -47,6 +47,18 @@ public class BookingController {
     private final com.jcbbooking.service.scheduler.BookingSchedulerService bookingSchedulerService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    // Called inside confirmBooking's transaction. The NOT NULL column needs a
+    // unique temporary value until the database assigns the identity on insert.
+    Booking insertBooking(Booking request) {
+        request.setId(null);
+        request.setBookingNumber("TMP-" + UUID.randomUUID());
+        Booking saved = bookingRepository.saveAndFlush(request);
+        // Keep the new namespace separate from legacy count-based RENTRON-31 etc.
+        saved.setBookingNumber("RENTRON-B" + saved.getId());
+        bookingRepository.flush();
+        return saved;
+    }
+
     @GetMapping("/unmatched")
     public ResponseEntity<?> unmatched(@AuthenticationPrincipal CustomUserDetails user) {
         if (user == null || user.getUser() == null || user.getUser().getRole() != Role.ADMIN)
@@ -326,11 +338,6 @@ public class BookingController {
             log.warn("Could not serialize fare snapshot: {}", e.getMessage());
         }
 
-        if (bookingRequest.getBookingNumber() == null || bookingRequest.getBookingNumber().trim().isEmpty()) {
-            long nextCount = bookingRepository.count() + 1;
-            bookingRequest.setBookingNumber(String.format("RENTRON-%02d", nextCount));
-        }
-
         // Generate 4-digit ride verification OTP and SHA-256 hash with security parameters
         String plainOtp = String.format("%04d", (int)(Math.random() * 9000) + 1000);
         bookingRequest.setOtp(plainOtp);
@@ -353,7 +360,7 @@ public class BookingController {
             }
         }
 
-        Booking savedBooking = bookingRepository.save(bookingRequest);
+        Booking savedBooking = insertBooking(bookingRequest);
 
         // Atomically clear customer cart after booking
         try {

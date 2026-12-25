@@ -44,6 +44,13 @@ public class GlobalExceptionHandler {
         log.debug("Client closed connection early: {}", ex.getMessage());
     }
 
+    @ExceptionHandler(org.springframework.dao.DataIntegrityViolationException.class)
+    public ResponseEntity<ApiResponse<Void>> handleDataConflict(org.springframework.dao.DataIntegrityViolationException ex) {
+        log.error("Database constraint prevented saving the request", ex);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error("Could not save this request. Refresh and check your details before retrying."));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleGeneralException(Exception ex) {
         if (ex.getCause() instanceof org.apache.catalina.connector.ClientAbortException ||
@@ -53,6 +60,6 @@ public class GlobalExceptionHandler {
         }
         log.error("Unhandled exception caught", ex);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("An unexpected error occurred: " + ex.getMessage()));
+                .body(ApiResponse.error("Something went wrong. Please try again later."));
     }
 }
