@@ -529,27 +529,18 @@ public class DatabaseInitializer implements CommandLineRunner {
                     .build());
         }
 
-        seedFigmaRideProductsAndPricing();
-        seedMachineryProductsAndPricing();
-
+        for (var seed : com.jcbbooking.service.CatalogDefault.ALL) {
+            Product templateProduct = productRepository.findByCode(seed.code())
+                    .orElseGet(() -> productRepository.save(seed.product()));
+            if (pricingRepository.findByProductId(templateProduct.getId()).isEmpty()) {
+                pricingRepository.save(seed.pricing(templateProduct.getId()));
+            }
+        }
+        seedExampleDriver();
         log.info("System successfully seeded and ready!");
     }
 
-    private void seedFigmaRideProductsAndPricing() {
-        log.info("Ensuring dynamic ride products and pricings match Figma specification...");
-        // 1. Auto - ₹143
-        seedOrUpdateRideProduct("Auto", "PROD_AUTO", "AUTO", "Reliable 3-wheeler auto rickshaw", 143.0, 14.0);
-        // 2. Bike - ₹98
-        seedOrUpdateRideProduct("Bike", "PROD_BIKE", "BIKE", "Fastest two-wheeler city bike ride", 98.0, 9.0);
-        // 3. Scooter - ₹100
-        seedOrUpdateRideProduct("Scooter", "PROD_SCOOTER", "BIKE", "Easy city gearless scooter ride", 100.0, 9.5);
-        // 4. Mini - ₹243
-        seedOrUpdateRideProduct("Mini", "PROD_MINI", "HATCHBACK", "Affordable and compact 4-seater hatchback", 243.0, 16.0);
-        // 5. Prime Sedan - ₹165
-        seedOrUpdateRideProduct("Prime Sedan", "PROD_SEDAN", "SEDAN", "Spacious top-rated sedans with extra legroom", 165.0, 17.0);
-        // 6. Prime SUV - ₹225
-        seedOrUpdateRideProduct("Prime SUV", "PROD_SUV", "SUV", "Spacious 6-seater premium SUVs", 225.0, 21.0);
-
+    private void seedExampleDriver() {
         // Seed Driver Naresh S (TS 34 T 7080, White Toyota Innova, rating 4.8) if missing
         if (driverRepository.findByPhone("+919811122399").isEmpty()) {
             Driver naresh = driverRepository.save(Driver.builder()
@@ -584,113 +575,6 @@ public class DatabaseInitializer implements CommandLineRunner {
                     .powertrain("DIESEL")
                     .build());
             log.info("Seeded Figma mock driver Naresh S (TS 34 T 7080)");
-        }
-    }
-
-    private void seedOrUpdateRideProduct(String name, String code, String category, String description, double price, double perKm) {
-        Product product = productRepository.findByCode(code).orElse(null);
-        if (product == null) {
-            product = Product.builder()
-                    .name(name)
-                    .code(code)
-                    .productType("RIDE")
-                    .category(category)
-                    .description(description)
-                    .active(true)
-                    .build();
-            product = productRepository.save(product);
-            log.info("Created ride product: {}", name);
-        } else {
-            product.setName(name);
-            product.setCategory(category);
-            product.setProductType("RIDE");
-            product.setActive(true);
-            product = productRepository.save(product);
-        }
-
-        Pricing pricing = pricingRepository.findByProductId(product.getId()).orElse(null);
-        if (pricing == null) {
-            pricing = Pricing.builder()
-                    .productId(product.getId())
-                    .pricingModel("RIDE")
-                    .chargingMethod("HOURLY")
-                    .basePrice(price)
-                    .minimumFare(price)
-                    .perKmPrice(perKm)
-                    .bookingFee(18.0)
-                    .taxPercentage(5.0)
-                    .active(true)
-                    .build();
-            pricingRepository.save(pricing);
-            log.info("Created pricing for {}: basePrice = {}", name, price);
-        } else {
-            pricing.setBasePrice(price);
-            pricing.setMinimumFare(price);
-            pricing.setPerKmPrice(perKm);
-            pricing.setActive(true);
-            pricingRepository.save(pricing);
-        }
-    }
-
-    private void seedMachineryProductsAndPricing() {
-        log.info("Ensuring dynamic machinery catalog products and pricings exist in database...");
-        seedOrUpdateMachineryProduct("JCB 3DX Super Eco", "JCB_3DX", "Backhoe Loader",
-                "Versatile heavy equipment for excavation, trenching, loading, and earthmoving.", 1000.0, 8000.0, "🚜");
-        seedOrUpdateMachineryProduct("Mini Excavator (3-5 Ton)", "MINI_EXCAVATOR", "Excavator",
-                "Ideal for urban sites, landscaping, narrow trenching, and utility works.", 850.0, 6800.0, "🏗️");
-        seedOrUpdateMachineryProduct("Heavy Excavator (20 Ton)", "HEAVY_EXCAVATOR", "Excavator",
-                "Heavy duty crawler excavator for mining, quarrying, and foundation excavation.", 1800.0, 14400.0, "🏗️");
-        seedOrUpdateMachineryProduct("Vibratory Soil Roller", "ROAD_ROLLER", "Compactor",
-                "Used for soil compaction, road base preparation, and asphalt rolling.", 1200.0, 9600.0, "🚜");
-        seedOrUpdateMachineryProduct("Hydraulic Mobile Crane", "MOBILE_CRANE", "Crane",
-                "For heavy lifting, structural erection, and equipment placing.", 2200.0, 17600.0, "🏗️");
-    }
-
-    private void seedOrUpdateMachineryProduct(String name, String code, String category, String description, double hourlyRate, double dailyRate, String icon) {
-        Product product = productRepository.findByCode(code).orElse(null);
-        if (product == null) {
-            product = Product.builder()
-                    .name(name)
-                    .code(code)
-                    .productType("HEAVY_EQUIPMENT")
-                    .category(category)
-                    .description(description)
-                    .imageUrl(icon)
-                    .active(true)
-                    .build();
-            product = productRepository.save(product);
-            log.info("Created dynamic machinery product: {}", name);
-        } else {
-            product.setName(name);
-            product.setCategory(category);
-            product.setProductType("HEAVY_EQUIPMENT");
-            product.setDescription(description);
-            product.setImageUrl(icon);
-            product.setActive(true);
-            product = productRepository.save(product);
-        }
-
-        Pricing pricing = pricingRepository.findByProductId(product.getId()).orElse(null);
-        if (pricing == null) {
-            pricing = Pricing.builder()
-                    .productId(product.getId())
-                    .pricingModel("HEAVY_EQUIPMENT")
-                    .chargingMethod("HOURLY_DAILY")
-                    .basePrice(hourlyRate)
-                    .perHourPrice(hourlyRate)
-                    .dailyRate(dailyRate)
-                    .operatorCharge(200.0)
-                    .bookingFee(50.0)
-                    .taxPercentage(5.0)
-                    .active(true)
-                    .build();
-            pricingRepository.save(pricing);
-        } else {
-            pricing.setBasePrice(hourlyRate);
-            pricing.setPerHourPrice(hourlyRate);
-            pricing.setDailyRate(dailyRate);
-            pricing.setActive(true);
-            pricingRepository.save(pricing);
         }
     }
 

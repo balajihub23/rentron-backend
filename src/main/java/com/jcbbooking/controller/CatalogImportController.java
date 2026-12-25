@@ -13,6 +13,12 @@ import java.util.Map;
 public class CatalogImportController {
     private final CatalogImport catalog;
 
+    @PostMapping("/api/v1/admin/vehicle-masters/chennai-rates")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> applyChennaiRates() throws IOException {
+        return ResponseEntity.ok(Map.of("success", true, "message", catalog.applyChennaiRates()));
+    }
+
     @PostMapping("/api/v1/admin/vehicle-masters/import-catalog")
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<?> install() throws IOException {

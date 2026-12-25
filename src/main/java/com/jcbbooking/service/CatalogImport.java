@@ -26,8 +26,15 @@ public class CatalogImport {
     private final JdbcTemplate db;
     private final UploadFolder uploads;
 
-    record Entry(String parent, String name, String capacity, String template, int percent, String icon) {
+    record Entry(String parent, String name, String capacity, String template, int percent, String icon, Double cargoBase, Double cargoKm) {
         String code() { return "RT_" + slug(parent + "_" + name); }
+        String productCode() { return percent == 100 ? template : code(); }
+        Pricing price(Pricing source, Long id) {
+            if (cargoBase == null) return derive(source, id, percent);
+            return Pricing.builder().productId(id).pricingModel("RIDE").chargingMethod("HOURLY")
+                    .basePrice(cargoBase).minimumFare(cargoBase).perKmPrice(cargoKm)
+                    .taxPercentage(source.getTaxPercentage()).active(true).build();
+        }
         String type() { return template.startsWith("PROD_") ? "RIDE" : "HEAVY_EQUIPMENT"; }
         String description() {
             if (capacity.equals("Payload")) return "Payload-based";
@@ -45,7 +52,8 @@ public class CatalogImport {
         return new ClassPathResource("catalog/vehicles.psv").getContentAsString(StandardCharsets.UTF_8)
                 .lines().filter(s -> !s.isBlank()).map(s -> {
                     String[] f = s.split("[|]");
-                    return new Entry(f[0],f[1],f[2],f[3],Integer.parseInt(f[4]),f[5]);
+                    return new Entry(f[0],f[1],f[2],f[3],Integer.parseInt(f[4]),f[5],
+                            f.length > 6 ? Double.valueOf(f[6]) : null, f.length > 7 ? Double.valueOf(f[7]) : null);
                 }).toList();
     }
 
@@ -68,6 +76,35 @@ public class CatalogImport {
         return rate;
     }
 
+    /** Explicit admin action. Ordinary imports never overwrite configured rates. */
+    @Transactional(rollbackFor = IOException.class)
+    public String applyChennaiRates() throws IOException {
+        int changed = 0;
+        for (Entry row : entries()) {
+            Product product = products.findByCode(row.productCode()).orElse(null);
+            if (product == null || !row.type().equals(product.getProductType())) continue;
+            Pricing rate = rates.findByProductId(product.getId()).orElse(null);
+            if (rate == null) continue;
+            CatalogDefault seed = CatalogDefault.ALL.stream().filter(s -> s.code().equals(row.template()))
+                    .findFirst().orElseThrow();
+            Pricing target = row.price(seed.pricing(product.getId()), product.getId());
+            rate.setBasePrice(target.getBasePrice());
+            rate.setMinimumFare(target.getMinimumFare());
+            rate.setPerKmPrice(target.getPerKmPrice());
+            rate.setPerMinutePrice(target.getPerMinutePrice());
+            rate.setPerHourPrice(target.getPerHourPrice());
+            rate.setDailyRate(target.getDailyRate());
+            rate.setBookingFee(0.0);
+            if ("HEAVY_EQUIPMENT".equals(row.type())) {
+                rate.setOperatorCharge(0.0);
+                rate.setExtraHourRate(0.0);
+            }
+            rates.save(rate);
+            changed++;
+        }
+        return "Updated " + changed + " catalog prices. Missing or incompatible products and prices were skipped.";
+    }
+
     @Transactional(rollbackFor = IOException.class)
     public String install() throws IOException {
         List<Entry> rows = entries();
@@ -75,9 +112,15 @@ public class CatalogImport {
         for (String key : rows.stream().map(Entry::template).distinct().sorted().toList()) {
             // Serialize simultaneous imports on the same set of template products.
             db.queryForList("SELECT id FROM products WHERE code=? FOR UPDATE", key);
-            Pricing rate = products.findByCode(key).filter(p -> Boolean.TRUE.equals(p.getActive()))
-                    .flatMap(p -> rates.findByProductIdAndActiveTrue(p.getId()))
-                    .orElseThrow(() -> new IllegalStateException("Enable product and pricing for " + key + " before importing."));
+            CatalogDefault seed = CatalogDefault.ALL.stream().filter(item -> item.code().equals(key))
+                    .findFirst().orElseThrow(() -> new IllegalStateException("Missing catalog defaults for " + key));
+            Product product = products.findByCode(key).orElseGet(() -> products.save(seed.product()));
+            Pricing rate = rates.findByProductId(product.getId())
+                    .orElseGet(() -> rates.save(seed.pricing(product.getId())));
+            // Disabled rows remain disabled. Never copy a disabled rate onto new models.
+            if (!Boolean.TRUE.equals(rate.getActive()) || !Boolean.TRUE.equals(product.getActive())) {
+                rate = seed.pricing(product.getId());
+            }
             Double unit = key.startsWith("PROD_") ? rate.getPerKmPrice() : rate.getPerHourPrice();
             if (unit == null || unit <= 0) throw new IllegalStateException("Check the unit rate for " + key);
             templates.put(key, rate);
@@ -132,18 +175,19 @@ public class CatalogImport {
                 """,parent,row.code(),row.name(),row.code());
         if (matches.size()>1) throw new IllegalStateException("Resolve duplicate models for " + row.name());
         Number linked = matches.isEmpty() ? null : (Number) matches.get(0).get("booking_product_id");
-        String code = row.percent()==100 ? row.template() : row.code();
-        Product product = linked == null ? products.findByCode(code).orElseGet(() -> Product.builder()
+        String code = row.productCode();
+        Optional<Product> existing = linked == null ? Optional.empty() : products.findById(linked.longValue());
+        Product product = existing.or(() -> products.findByCode(code)).orElseGet(() -> Product.builder()
                 .code(code).name(row.parent()+" · "+row.name()).productType(row.type())
                 .category(row.capacity().equals("Payload") ? "CARGO" : slug(row.parent()))
-                .description(row.description()).active(true).build()) : products.findById(linked.longValue()).orElseThrow();
+                .description(row.description()).active(true).build());
         if (!row.type().equals(product.getProductType())) throw new IllegalStateException("Check product type for " + product.getCode());
         if (product.getImageUrl()==null || product.getImageUrl().isBlank() || product.getImageUrl().matches("[^a-zA-Z0-9/]+")) {
             product.setImageUrl(row.image());
             product = products.save(product);
         }
         long productId = product.getId();
-        if (rates.findByProductId(productId).isEmpty()) rates.save(derive(template,productId,row.percent()));
+        if (rates.findByProductId(productId).isEmpty()) rates.save(row.price(template,productId));
         if (!matches.isEmpty()) {
             long id = ((Number) matches.get(0).get("id")).longValue();
             db.update("""

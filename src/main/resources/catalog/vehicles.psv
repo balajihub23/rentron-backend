@@ -16,13 +16,13 @@ Bike|Electric Scooter|2|PROD_SCOOTER|90|scooter
 Auto|Normal Passenger Auto|3|PROD_AUTO|100|auto
 Auto|Share Auto|5-7|PROD_AUTO|115|auto
 Auto|Electric Passenger Auto|3-5|PROD_AUTO|95|auto
-Auto|Cargo Auto|Payload|PROD_AUTO|130|cargo
-Auto|Large Cargo Auto|Payload|PROD_AUTO|155|cargo
-Tempo|Mini Tempo|Payload|PROD_AUTO|170|truck
-Tempo|Tata Ace Type|Payload|PROD_AUTO|185|truck
-Tempo|Pickup Truck|Payload|PROD_AUTO|205|truck
-Tempo|Tata 407 Type|Payload|PROD_AUTO|260|truck
-Tempo|Goods Carrier|Payload|PROD_AUTO|230|truck
+Auto|Cargo Auto|Payload|PROD_AUTO|130|cargo|80|18
+Auto|Large Cargo Auto|Payload|PROD_AUTO|155|cargo|115|21
+Tempo|Mini Tempo|Payload|PROD_AUTO|170|truck|150|22
+Tempo|Tata Ace Type|Payload|PROD_AUTO|185|truck|190|24
+Tempo|Pickup Truck|Payload|PROD_AUTO|205|truck|225|27
+Tempo|Tata 407 Type|Payload|PROD_AUTO|260|truck|350|36
+Tempo|Goods Carrier|Payload|PROD_AUTO|230|truck|270|30
 Tempo Traveller|9 Seater|9|PROD_SUV|140|van
 Tempo Traveller|12 Seater|12|PROD_SUV|165|van
 Tempo Traveller|17 Seater|17|PROD_SUV|200|van
@@ -41,7 +41,7 @@ JCB|Motor Grader|Road grading equipment|ROAD_ROLLER|150|grader
 Excavator|Mini||MINI_EXCAVATOR|100|excavator
 Excavator|Medium||HEAVY_EXCAVATOR|75|excavator
 Excavator|Heavy||HEAVY_EXCAVATOR|100|excavator
-Crane|Hydra||MOBILE_CRANE|75|crane
+Crane|Hydra||MOBILE_CRANE|80|crane
 Crane|Mobile||MOBILE_CRANE|100|crane
 Crane|Tower||MOBILE_CRANE|175|crane
 Crane|Crawler||MOBILE_CRANE|150|crane
@@ -58,15 +58,15 @@ Tipper|10 Wheel||JCB_3DX|160|dumper
 Tipper|12 Wheel||JCB_3DX|185|dumper
 Loader|Wheel Loader||JCB_3DX|130|loader
 Loader|Skid Steer||JCB_3DX|90|loader
-Forklift|2 Ton||JCB_3DX|75|forklift
-Forklift|3 Ton||JCB_3DX|95|forklift
-Forklift|5 Ton||JCB_3DX|125|forklift
+Forklift|2 Ton||JCB_3DX|60|forklift
+Forklift|3 Ton||JCB_3DX|70|forklift
+Forklift|5 Ton||JCB_3DX|95|forklift
 Concrete Equipment|Mixer||JCB_3DX|60|mixer
 Concrete Equipment|Transit Mixer||JCB_3DX|155|mixer
 Concrete Equipment|Concrete Pump||JCB_3DX|190|mixer
 Road Equipment|Motor Grader||ROAD_ROLLER|145|grader
 Road Equipment|Paver Finisher||ROAD_ROLLER|180|grader
 Lifting Equipment|Scissor Lift||MOBILE_CRANE|55|lift
-Lifting Equipment|Boom Lift||MOBILE_CRANE|75|lift
+Lifting Equipment|Boom Lift||MOBILE_CRANE|105|lift
 Trailer|Flatbed||JCB_3DX|120|trailer
 Trailer|Lowbed||JCB_3DX|155|trailer
