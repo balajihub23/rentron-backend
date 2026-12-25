@@ -30,14 +30,14 @@ public class OtpServiceImpl implements OtpService {
     @Override
     @Transactional
     public OtpVerification generateOtp(String phone, OtpPurpose purpose) {
-        log.info("Generating OTP for phone: {}, purpose: {}", phone, purpose);
+        log.info("Generating OTP for purpose: {}", purpose);
 
         // Check if there is a previous OTP record that is currently blocking the user
         Optional<OtpVerification> latestOpt = otpVerificationRepository.findFirstByPhoneAndPurposeOrderByCreatedAtDesc(phone, purpose);
         if (latestOpt.isPresent()) {
             OtpVerification lastOtp = latestOpt.get();
             if (lastOtp.getBlockedUntil() != null && lastOtp.getBlockedUntil().isAfter(LocalDateTime.now())) {
-                log.warn("Phone number {} is blocked from requesting OTPs until {}", phone, lastOtp.getBlockedUntil());
+                log.warn("OTP requests blocked until {}", lastOtp.getBlockedUntil());
                 throw new OtpException("OTP service is temporarily blocked for this phone due to too many failed attempts. Try again after " + lastOtp.getBlockedUntil());
             }
         }
@@ -58,28 +58,17 @@ public class OtpServiceImpl implements OtpService {
         OtpVerification savedOtp = otpVerificationRepository.save(otpVerification);
         savedOtp.setRawCode(rawOtpCode);
         
-        // Log the raw OTP for diagnostics
-        log.info("--------------------------------------------------");
-        log.info("AUTH OTP: Generated OTP code [{}] for phone [{}] with purpose [{}]", rawOtpCode, phone, purpose);
-        log.info("--------------------------------------------------");
-
-        // Broadcast OTP over WebSocket for live testing & UI auto-fill
-        try {
-            webSocketNotificationService.sendAuthOtpEvent(phone, rawOtpCode);
-        } catch (Exception ex) {
-            log.warn("Failed to broadcast WebSocket OTP for {}: {}", phone, ex.getMessage());
-        }
-
         // Dispatch real SMS via Fast2SMS gateway if enabled
         try {
             boolean sent = smsService.sendOtpSms(phone, rawOtpCode);
+            savedOtp.setSmsAccepted(sent);
             if (sent) {
-                log.info("Fast2SMS successfully delivered OTP code to phone [{}]", phone);
+                log.info("Fast2SMS accepted OTP request");
             } else {
-                log.info("Fast2SMS not dispatched (disabled in settings, missing key, or gateway returned false). Fallback mock code: [{}]", rawOtpCode);
+                log.warn("OTP SMS delivery unavailable");
             }
         } catch (Exception ex) {
-            log.warn("Error calling Fast2SMS service for phone [{}]: {}", phone, ex.getMessage());
+            log.warn("SMS delivery failed");
         }
 
         return savedOtp;
@@ -88,7 +77,7 @@ public class OtpServiceImpl implements OtpService {
     @Override
     @Transactional
     public boolean verifyOtp(String phone, String otpCode, OtpPurpose purpose) {
-        log.info("Verifying OTP for phone: {}, purpose: {}", phone, purpose);
+        log.info("Verifying OTP for purpose: {}", purpose);
 
         OtpVerification otpVerification = otpVerificationRepository
                 .findFirstByPhoneAndPurposeOrderByCreatedAtDesc(phone, purpose)
@@ -121,7 +110,7 @@ public class OtpServiceImpl implements OtpService {
             otpVerification.setVerified(true);
             otpVerification.setAttempts(otpVerification.getAttempts() + 1);
             otpVerificationRepository.save(otpVerification);
-            log.info("OTP verification successful for phone: {}", phone);
+            log.info("OTP verification successful");
             return true;
         } else {
             int newAttempts = otpVerification.getAttempts() + 1;
@@ -131,7 +120,7 @@ public class OtpServiceImpl implements OtpService {
                 // Rule 7: Block OTP retry temporarily after max attempts
                 otpVerification.setBlockedUntil(now.plusMinutes(15));
                 otpVerificationRepository.save(otpVerification);
-                log.warn("Phone number {} blocked due to reaching max OTP attempts", phone);
+                log.warn("OTP attempt limit reached");
                 throw new OtpException("Invalid OTP code. Max attempts exceeded. This phone number has been temporarily blocked for 15 minutes");
             } else {
                 otpVerificationRepository.save(otpVerification);

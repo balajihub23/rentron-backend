@@ -80,6 +80,7 @@ public class FcmNotificationService {
         }
     }
 
+
     public boolean isFirebaseActive() {
         return isInitialized;
     }

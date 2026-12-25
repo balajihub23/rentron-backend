@@ -14,18 +14,23 @@ import org.springframework.web.bind.annotation.*;
 @RequiredArgsConstructor
 @Slf4j
 public class AuthController {
+    @org.springframework.beans.factory.annotation.Value("${rentron.local-test-otp:false}")
+    private boolean localTestOtp;
 
     private final AuthService authService;
 
     @PostMapping("/send-otp")
     public ResponseEntity<ApiResponse<java.util.Map<String, Object>>> sendOtp(@Valid @RequestBody SendOtpRequest request) {
-        log.info("REST request to send OTP to: {}", request.getPhone());
-        String rawOtp = authService.sendOtp(request);
+        var dispatch = authService.sendOtp(request);
+        String rawOtp = dispatch.code();
         java.util.Map<String, Object> data = new java.util.HashMap<>();
         data.put("phone", request.getPhone());
-        data.put("testOtp", rawOtp);
-        data.put("message", "OTP generated and broadcast via WebSocket");
-        return ResponseEntity.ok(ApiResponse.success("OTP sent successfully", data));
+        if (localTestOtp) data.put("testOtp", rawOtp);
+        if (!dispatch.smsAccepted() && data.get("testOtp") == null) {
+            return ResponseEntity.status(503).body(ApiResponse.error("Verification code delivery is unavailable. Please try again later."));
+        }
+        data.put("message", "OTP requested");
+        return ResponseEntity.ok(ApiResponse.success("OTP request accepted", data));
     }
 
     @PostMapping("/verify-otp")

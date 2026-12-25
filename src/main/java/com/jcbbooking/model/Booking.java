@@ -14,6 +14,17 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Booking {
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Boolean stopReached;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Integer customerRating;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    @Column(length = 1000)
+    private String customerReview;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Double cancellationCharge;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Double refundDue;
     private String workType;
     private String landmark;
     private String contactPhone;
@@ -116,9 +127,19 @@ public class Booking {
     private Double driverTip = 0.0;
 
     @Column(name = "otp", length = 10)
+    @lombok.ToString.Exclude
     private String otp;
 
+    @com.fasterxml.jackson.annotation.JsonGetter("otp")
+    public String customerOtp() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.getPrincipal() instanceof com.jcbbooking.security.CustomUserDetails caller
+                && caller.getId().equals(customerId) ? otp : null;
+    }
+
     @Column(name = "ride_start_otp_hash", length = 128)
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
     private String rideStartOtpHash;
 
     @Column(name = "otp_generated_at")
@@ -233,6 +254,15 @@ public class Booking {
     @Builder.Default
     @Column(name = "status", nullable = false, length = 50)
     private String status = "PENDING"; // PENDING, CONFIRMED, ASSIGNED, ACCEPTED, DRIVER_ON_THE_WAY, STARTED, IN_PROGRESS, COMPLETED, CANCELLED, REJECTED
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private String gatewayOrderId;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private String gatewayPaymentId;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Long gatewayAmount;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Integer checkoutTip;
 
     @Builder.Default
     @Column(name = "payment_status", nullable = false, length = 50)

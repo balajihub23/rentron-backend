@@ -4,7 +4,11 @@ import com.jcbbooking.dto.*;
 
 public interface AuthService {
 
-    String sendOtp(SendOtpRequest request);
+    record OtpDispatch(String code, boolean smsAccepted) {
+        @Override public String toString() { return "OtpDispatch[redacted]"; }
+    }
+
+    OtpDispatch sendOtp(SendOtpRequest request);
 
     AuthResponse verifyOtpLogin(VerifyOtpRequest request);
 

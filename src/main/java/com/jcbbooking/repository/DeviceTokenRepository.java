@@ -8,6 +8,7 @@ import java.util.Optional;
 
 @Repository
 public interface DeviceTokenRepository extends JpaRepository<DeviceToken, Long> {
+    Optional<DeviceToken> findFirstByUserIdAndActiveTrueAndPlatformOrderByLastSeenAtDescIdDesc(Long userId, String platform);
     List<DeviceToken> findAllByUserIdAndActiveTrue(Long userId);
     List<DeviceToken> findAllByUserId(Long userId);
     Optional<DeviceToken> findByUserIdAndDeviceToken(Long userId, String deviceToken);

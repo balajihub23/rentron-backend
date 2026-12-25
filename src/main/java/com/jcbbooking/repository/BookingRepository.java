@@ -9,6 +9,11 @@ import java.util.Optional;
 
 @Repository
 public interface BookingRepository extends JpaRepository<Booking, Long> {
+    @org.springframework.data.jpa.repository.Query("select distinct b.driverId from Booking b where b.driverId is not null and b.status in ('ASSIGNED','ACCEPTED','DRIVER_ON_THE_WAY','ARRIVED','STARTED','IN_PROGRESS')")
+    java.util.Set<Long> busyDriverIds();
+    @org.springframework.data.jpa.repository.Query("select b from Booking b where b.driverId in ?1 and (b.createdAt >= ?2 or b.status in ('ASSIGNED','ACCEPTED','DRIVER_ON_THE_WAY','ARRIVED','STARTED','IN_PROGRESS'))")
+    List<Booking> fleetActivity(java.util.Collection<Long> ids, java.time.LocalDateTime since);
+
     @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
     @org.springframework.data.jpa.repository.Query("select b from Booking b where b.id = ?1")
     java.util.Optional<Booking> lockById(Long id);

@@ -106,7 +106,7 @@ public class BookingAssignmentService {
             return;
         }
 
-        executeLayerSearch(bookingId, 1, 0.0, settings.getInitialRadiusKm(), pickupLat, pickupLon, settings);
+        executeLayerSearch(bookingId, 1, 0.0, Math.min(settings.getMaxRadiusKm(), Math.max(0.1, settings.getInitialRadiusKm())), pickupLat, pickupLon, settings);
     }
 
     private void executeLayerSearch(Long bookingId, int layerIndex, double minRadiusKm, double maxLayerRadiusKm,
@@ -225,7 +225,7 @@ public class BookingAssignmentService {
         // Schedule timeout before progressing to next layer
         int timeoutSec = settings.getAssignmentTimeoutSeconds();
         double nextMinRadius = maxLayerRadiusKm;
-        double nextMaxRadius = maxLayerRadiusKm + settings.getRadiusIncrementKm();
+        double nextMaxRadius = nextRadius(maxLayerRadiusKm, settings);
 
         scheduler.schedule(() -> {
             Booking freshBooking = bookingRepository.findById(bookingId).orElse(null);
@@ -245,12 +245,19 @@ public class BookingAssignmentService {
         }, timeoutSec, TimeUnit.SECONDS);
     }
 
+    static double nextRadius(double current, BookingSetting settings) {
+        double increment = settings.getRadiusIncrementKm();
+        // Expand by one configured step first, then double the coverage radius.
+        return Math.min(settings.getMaxRadiusKm(), current <= settings.getInitialRadiusKm()
+                && increment > 0 ? current + increment : current * 2);
+    }
+
     private void advanceSearch(Booking booking,int layerIndex,double maxLayerRadiusKm,double pickupLat,
             double pickupLon,BookingSetting settings) {
         Long bookingId = booking.getId();
             log.info("No eligible candidates found in Layer {} for Booking ID {}. Checking next layer...", layerIndex, bookingId);
             double nextMinRadius = maxLayerRadiusKm;
-            double nextMaxRadius = maxLayerRadiusKm + settings.getRadiusIncrementKm();
+            double nextMaxRadius = nextRadius(maxLayerRadiusKm, settings);
 
             if (nextMinRadius < settings.getMaxRadiusKm()) {
                 executeLayerSearch(bookingId, layerIndex + 1, nextMinRadius, Math.min(nextMaxRadius, settings.getMaxRadiusKm()), pickupLat, pickupLon, settings);
@@ -276,7 +283,7 @@ public class BookingAssignmentService {
     /**
      * Concurrency-safe atomic driver acceptance.
      */
-    @Transactional
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public boolean acceptBookingOffer(Long bookingId, String candidateType, Long candidateId, Long userId) {
         log.info("Candidate {} ID {} accepting booking offer for booking ID {}", candidateType, candidateId, bookingId);
 
@@ -322,6 +329,12 @@ public class BookingAssignmentService {
                     return false;
                 }
             }
+        }
+
+        // Lock the driver before checking for a competing acceptance on another booking.
+        if ("DRIVER".equalsIgnoreCase(candidateType)) {
+            var locked = driverRepository.lockById(candidateId).orElse(null);
+            if (locked == null || userId == null || !userId.equals(locked.getUserId())) return false;
         }
 
         // Determine driver & contractor IDs
@@ -543,38 +556,20 @@ public class BookingAssignmentService {
         var options = vehicleCatalog.active();
 
         // 1. Search Drivers with Full Eligibility Verification
-        List<Driver> activeDrivers = driverRepository.findAllByStatus("ACTIVE");
+        List<Driver> activeDrivers = driverRepository.onlineWithApprovedVehicle();
+        var busy = bookingRepository.busyDriverIds();
+        var rejected = bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(booking.getId()).stream()
+                .filter(a -> "DRIVER".equals(a.getCandidateType()) && "REJECTED".equalsIgnoreCase(a.getStatus()))
+                .map(BookingAssignment::getCandidateId).collect(java.util.stream.Collectors.toSet());
         for (Driver d : activeDrivers) {
-            // Must have valid coordinates
-            if (d.getLatitude() != null && d.getLongitude() != null) {
-                // Must be online
-                if (Boolean.TRUE.equals(d.getIsOnline())) {
-                    // Vehicle type matching
-                    if (VehicleCatalog.eligible(options, d, product, booking.getVehicleModelId(), booking.getVehicleSubModelId())) {
-                        if (d.getLocationUpdatedAt() != null && !d.getLocationUpdatedAt().isBefore(staleThreshold)) {
-                            // Check conflicting active booking
-                            boolean hasActiveRide = bookingRepository.existsByDriverIdAndStatusIn(
-                                    d.getId(), List.of("ASSIGNED", "ACCEPTED", "DRIVER_ON_THE_WAY", "ARRIVED", "STARTED", "IN_PROGRESS")
-                            );
-                            if (!hasActiveRide) {
-                                // Check if already rejected in this dispatch round
-                                List<BookingAssignment> priorOffers = bookingAssignmentRepository.findAllByBookingIdAndCandidateTypeAndCandidateId(booking.getId(), "DRIVER", d.getId());
-                                boolean alreadyRejected = priorOffers.stream().anyMatch(po -> "REJECTED".equalsIgnoreCase(po.getStatus()));
-
-                                if (!alreadyRejected) {
-                                    double dist = HaversineDistanceUtil.calculateDistanceKm(pickupLat, pickupLon, d.getLatitude(), d.getLongitude());
-                                    log.info("Checking driver ID {} (userId: {}), dist: {} km, minR: {}, maxR: {}",
-                                            d.getId(), d.getUserId(), dist, minRadiusKm, maxRadiusKm);
-                                    if (dist >= minRadiusKm && dist <= maxRadiusKm) {
-                                        if (strategy.isDriverAvailable(d.getId(), booking)) {
-                                            candidates.add(new CandidateWrapper("DRIVER", d.getId(), d.getUserId(), dist, d.getRating() != null ? d.getRating() : 4.0));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if (!Boolean.TRUE.equals(d.getIsOnline()) || d.getLatitude() == null || d.getLongitude() == null
+                    || d.getLocationUpdatedAt() == null || d.getLocationUpdatedAt().isBefore(staleThreshold)
+                    || busy.contains(d.getId()) || rejected.contains(d.getId())) continue;
+            double dist = HaversineDistanceUtil.calculateDistanceKm(pickupLat, pickupLon, d.getLatitude(), d.getLongitude());
+            if (dist > maxRadiusKm || (minRadiusKm > 0 && dist <= minRadiusKm)) continue;
+            if (VehicleCatalog.eligible(options, d, product, booking.getVehicleModelId(), booking.getVehicleSubModelId())
+                    && strategy.isDriverAvailable(d.getId(), booking)) {
+                candidates.add(new CandidateWrapper("DRIVER", d.getId(), d.getUserId(), dist, d.getRating() != null ? d.getRating() : 4.0));
             }
         }
 
@@ -590,7 +585,7 @@ public class BookingAssignmentService {
 
                     if (!alreadyRejected) {
                         double dist = HaversineDistanceUtil.calculateDistanceKm(pickupLat, pickupLon, c.getLatitude(), c.getLongitude());
-                        if (dist >= minRadiusKm && dist <= maxRadiusKm) {
+                        if ((minRadiusKm == 0 || dist > minRadiusKm) && dist <= maxRadiusKm) {
                             if (strategy.isContractorAvailable(c.getId(), booking)) {
                                 candidates.add(new CandidateWrapper("CONTRACTOR", c.getId(), c.getUserId(), dist, c.getRating() != null ? c.getRating() : 4.0));
                             }

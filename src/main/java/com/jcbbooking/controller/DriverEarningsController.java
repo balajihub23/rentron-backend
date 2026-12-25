@@ -43,19 +43,17 @@ public class DriverEarningsController {
         }
 
         List<Booking> completedBookings = bookingRepository.findAllByDriverId(driver.getId())
-                .stream().filter(b -> "COMPLETED".equalsIgnoreCase(b.getStatus())).toList();
+                .stream().filter(b -> "COMPLETED".equalsIgnoreCase(b.getStatus()) && "PAID".equalsIgnoreCase(b.getPaymentStatus())).toList();
 
-        double totalEarned = completedBookings.stream()
-                .mapToDouble(b -> b.getDriverAmount() != null && b.getDriverAmount() > 0 ? b.getDriverAmount() : b.getTotalAmount() * 0.8)
-                .sum();
+        double totalEarned = earned(completedBookings, false);
 
         List<DriverWithdrawal> withdrawals = withdrawalRepository.findAllByDriverIdOrderByRequestedAtDesc(driver.getId());
         double totalWithdrawn = withdrawals.stream()
-                .filter(w -> "APPROVED".equalsIgnoreCase(w.getStatus()) || "PROCESSED".equalsIgnoreCase(w.getStatus()))
+                .filter(w -> "APPROVED".equalsIgnoreCase(w.getStatus()) || "PROCESSED".equalsIgnoreCase(w.getStatus()) || "PENDING".equalsIgnoreCase(w.getStatus()))
                 .mapToDouble(DriverWithdrawal::getAmount)
                 .sum();
 
-        double withdrawableAmount = Math.max(0.0, totalEarned - totalWithdrawn);
+        double withdrawableAmount = Math.max(0.0, earned(completedBookings, true) - totalWithdrawn);
         List<DriverBankAccount> bankAccounts = bankAccountRepository.findAllByUserIdOrderByIdDesc(userDetails.getId());
 
         Map<String, Object> response = new HashMap<>();
@@ -170,7 +168,7 @@ public class DriverEarningsController {
     }
 
     @PostMapping("/withdraw")
-    @Transactional
+    @Transactional(isolation = org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public ResponseEntity<ApiResponse<DriverWithdrawal>> requestWithdrawal(
             @RequestParam Double amount,
             @RequestParam(required = false) Long bankAccountId,
@@ -183,7 +181,8 @@ public class DriverEarningsController {
             return ResponseEntity.status(404).body(ApiResponse.error("Driver profile not found"));
         }
 
-        if (amount == null || amount <= 0) {
+        driverRepository.lockById(driver.getId()).orElseThrow();
+        if (amount == null || !Double.isFinite(amount) || amount <= 0 || java.math.BigDecimal.valueOf(amount).scale() > 2) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Withdrawal amount must be greater than zero"));
         }
 
@@ -209,11 +208,9 @@ public class DriverEarningsController {
 
         // 2. Check withdrawable balance
         List<Booking> completedBookings = bookingRepository.findAllByDriverId(driver.getId())
-                .stream().filter(b -> "COMPLETED".equalsIgnoreCase(b.getStatus())).toList();
+                .stream().filter(b -> "COMPLETED".equalsIgnoreCase(b.getStatus()) && "PAID".equalsIgnoreCase(b.getPaymentStatus())).toList();
 
-        double totalEarned = completedBookings.stream()
-                .mapToDouble(b -> b.getDriverAmount() != null && b.getDriverAmount() > 0 ? b.getDriverAmount() : b.getTotalAmount() * 0.8)
-                .sum();
+        double totalEarned = earned(completedBookings, true);
 
         List<DriverWithdrawal> withdrawals = withdrawalRepository.findAllByDriverIdOrderByRequestedAtDesc(driver.getId());
         double totalWithdrawnOrPending = withdrawals.stream()
@@ -242,5 +239,13 @@ public class DriverEarningsController {
 
         DriverWithdrawal saved = withdrawalRepository.save(withdrawal);
         return ResponseEntity.ok(ApiResponse.success("Withdrawal request submitted successfully", saved));
+    }
+
+    static double earned(List<Booking> paidTrips, boolean withdrawableOnly) {
+        return paidTrips.stream()
+                .filter(b -> !withdrawableOnly || !"CASH".equalsIgnoreCase(b.getPaymentMethod()))
+                .mapToDouble(b -> b.getDriverAmount() != null && b.getDriverAmount() > 0
+                        ? b.getDriverAmount() : b.getTotalAmount() * 0.8)
+                .sum();
     }
 }

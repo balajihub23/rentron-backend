@@ -62,16 +62,36 @@ public class CustomerController {
     public ResponseEntity<ApiResponse<com.jcbbooking.model.Address>> saveCustomerAddress(
             @RequestBody com.jcbbooking.model.Address addressRequest,
             @AuthenticationPrincipal CustomUserDetails userDetails) {
-        log.info("REST request to save customer address with lat/lng: lat={}, lng={}", addressRequest.getLatitude(), addressRequest.getLongitude());
-        
-        Long userId = (userDetails != null && userDetails.getUser() != null) ? userDetails.getId() : 1L;
-
-        String fullAddr = addressRequest.getAddressLine1();
-        if (fullAddr == null || fullAddr.isEmpty()) {
-            fullAddr = addressRequest.getLandmark();
+        if (userDetails == null || userRepository.lockAddressOwner(userDetails.getId()).isEmpty())
+            return ResponseEntity.status(401).body(ApiResponse.error("Please sign in"));
+        Long userId = userDetails.getId();
+        var existing = addressRepository.findAllByUserIdAndActiveTrue(userId);
+        var current = existing.stream().filter(a -> a.getId().equals(addressRequest.getId())).findFirst().orElse(null);
+        if (addressRequest.getId() != null && current == null)
+            return ResponseEntity.status(404).body(ApiResponse.error("Address no longer available"));
+        if (current != null && addressRequest.getAddressLine1() == null && Boolean.TRUE.equals(addressRequest.getIsDefault())) {
+            existing.forEach(a -> a.setIsDefault(a == current));
+            return ResponseEntity.ok(ApiResponse.success("Default address updated", current));
         }
-
+        String fullAddr = addressRequest.getAddressLine1();
+        if (fullAddr == null || fullAddr.isBlank())
+            return ResponseEntity.badRequest().body(ApiResponse.error("Enter an address"));
+        String key = fullAddr.trim().replaceAll("\\s+", " ");
+        for (var other : existing) {
+            if (other != current && other.getAddressLine1() != null
+                    && key.equalsIgnoreCase(other.getAddressLine1().trim().replaceAll("\\s+", " "))
+                    && java.util.Objects.toString(other.getAddressLine2(), "").trim()
+                        .equalsIgnoreCase(java.util.Objects.toString(addressRequest.getAddressLine2(), "").trim()))
+                return ResponseEntity.status(409).body(ApiResponse.error("This address is already saved"));
+        }
+        if (Boolean.TRUE.equals(addressRequest.getIsDefault()))
+            existing.forEach(a -> a.setIsDefault(false));
+        if (current != null && fullAddr.equals(current.getAddressLine1()) && addressRequest.getLatitude() == null) {
+            addressRequest.setLatitude(current.getLatitude());
+            addressRequest.setLongitude(current.getLongitude());
+        }
         com.jcbbooking.model.Address address = com.jcbbooking.model.Address.builder()
+                .id(addressRequest.getId())
                 .userId(userId)
                 .addressType(addressRequest.getAddressType() != null ? addressRequest.getAddressType() : "SITE_LOCATION")
                 .label(addressRequest.getLabel() != null ? addressRequest.getLabel() : "Site")
@@ -90,12 +110,34 @@ public class CustomerController {
                 .build();
 
         com.jcbbooking.model.Address saved = addressRepository.save(address);
-        log.info("Successfully saved address ID {} in customer_addresses with latitude {} and longitude {}", saved.getId(), saved.getLatitude(), saved.getLongitude());
+
         return ResponseEntity.ok(ApiResponse.success("Address saved successfully with location coordinates", saved));
     }
 
-    @PutMapping("/me")
+    public record Registration(
+            @jakarta.validation.constraints.NotBlank String fullName,
+            @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Email String email) {}
+
     @PostMapping("/register")
+    @Transactional
+    public ResponseEntity<ApiResponse<Registration>> registerProfile(
+            @jakarta.validation.Valid @RequestBody Registration form,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        User user = principal == null ? null : userRepository.findById(principal.getId()).orElse(null);
+        if (user == null || !Boolean.TRUE.equals(user.getActive())) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Please sign in again."));
+        }
+        String email = form.email().trim();
+        if (userRepository.existsByEmailIgnoreCaseAndIdNot(email, user.getId())) {
+            return ResponseEntity.status(409).body(ApiResponse.error("Email already registered."));
+        }
+        user.setFullName(form.fullName().trim());
+        user.setEmail(email);
+        userRepository.saveAndFlush(user);
+        return ResponseEntity.ok(ApiResponse.success("Profile saved", new Registration(user.getFullName(), email)));
+    }
+
+    @PutMapping("/me")
     @Transactional
     public ResponseEntity<ApiResponse<User>> registerOrUpdateProfile(
             @RequestBody User customerRequest,

@@ -75,6 +75,11 @@ public class BookingSettingController {
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<ApiResponse<BookingSetting>> updateSettings(@RequestBody BookingSetting request) {
         log.info("REST request to update booking settings");
+        if ((request.getInitialRadiusKm() != null && !(request.getInitialRadiusKm() > 0))
+                || (request.getRadiusIncrementKm() != null && !(request.getRadiusIncrementKm() > 0))
+                || (request.getMaxRadiusKm() != null && !(request.getMaxRadiusKm() > 0))
+                || (request.getAssignmentTimeoutSeconds() != null && request.getAssignmentTimeoutSeconds() < 1))
+            return ResponseEntity.badRequest().body(ApiResponse.error("Search distances and timeout must be positive"));
         BookingSetting existing = bookingAssignmentService.getOrInitSettings();
 
         if (request.getKeyId() != null) existing.setKeyId(request.getKeyId());
@@ -141,6 +146,7 @@ public class BookingSettingController {
         }
     }
 
+    @PreAuthorize("hasRole('ADMIN')")
     @GetMapping("/assignments/{bookingId}")
     public ResponseEntity<ApiResponse<List<BookingAssignment>>> getAssignmentAuditHistory(@PathVariable Long bookingId) {
         log.info("REST request to get assignment audit history for booking ID {}", bookingId);

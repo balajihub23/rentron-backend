@@ -27,6 +27,8 @@ public class BookingSetting {
 	private String keyId;
 
 	@Column(name = "key_secret", length = 150)
+	@lombok.ToString.Exclude
+	@com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
 	private String keySecret;
 
 	@Builder.Default
@@ -87,6 +89,8 @@ public class BookingSetting {
 
 	// --- Push Notification Configuration (FCM) ---
 	@Column(name = "fcm_server_key", length = 500)
+	@lombok.ToString.Exclude
+	@com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
 	private String fcmServerKey;
 
 	@Column(name = "fcm_project_id", length = 150)
@@ -108,6 +112,8 @@ public class BookingSetting {
 	private String smtpUsername;
 
 	@Column(name = "smtp_password", length = 150)
+	@lombok.ToString.Exclude
+	@com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
 	private String smtpPassword;
 
 	@Column(name = "smtp_from_email", length = 150)
@@ -123,6 +129,8 @@ public class BookingSetting {
 	private String fast2smsUrl = "https://www.fast2sms.com/dev/bulkV2";
 
 	@Column(name = "fast2sms_api_key", length = 200)
+	@lombok.ToString.Exclude
+	@com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
 	private String fast2smsApiKey;
 
 	@Builder.Default

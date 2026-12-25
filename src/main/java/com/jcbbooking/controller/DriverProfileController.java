@@ -27,14 +27,15 @@ import java.util.Optional;
 @RequiredArgsConstructor
 @Slf4j
 public class DriverProfileController {
+    private final com.jcbbooking.service.DriverEmail driverEmail;
     private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
     private final com.jcbbooking.repository.VehicleRepository workVehicles;
 
     private boolean canWork(Driver driver) {
-        return java.util.Set.of("ACTIVE", "APPROVED", "OFFLINE", "BUSY", "ONLINE", "VERIFIED")
+        return !"FLEET_OWNER".equals(driver.getSelectedRole()) && java.util.Set.of("ACTIVE", "APPROVED", "OFFLINE", "BUSY", "ONLINE", "VERIFIED")
             .contains(String.valueOf(driver.getStatus()).toUpperCase(java.util.Locale.ROOT))
-            && workVehicles.findByDriverIdOrderByCreatedAtDesc(driver.getId()).stream()
+            && workVehicles.forWork(driver.getId(), "FLEET".equals(driver.getOperationType())).stream()
                 .anyMatch(v -> "APPROVED".equalsIgnoreCase(v.getStatus()) || "ACTIVE".equalsIgnoreCase(v.getStatus()));
     }
 
@@ -74,6 +75,13 @@ public class DriverProfileController {
                     .findFirst().orElse(null);
         }
 
+        if (driver != null && !userDetails.getId().equals(driver.getUserId())) {
+            if (driver.getUserId() != null || cleanPhone.length() != 10)
+                return ResponseEntity.status(409).body(ApiResponse.error("Driver account link needs review"));
+            driver.setUserId(userDetails.getId());
+            driverRepository.save(driver);
+        }
+
         // Fallback to PartnerApproval table
         if (driver == null && rawPhone != null) {
             final String phoneSearch = rawPhone;
@@ -106,7 +114,7 @@ public class DriverProfileController {
         if (driver == null && userDetails.getUser() != null) {
             driver = Driver.builder()
                     .userId(userDetails.getId())
-                    .fullName(userDetails.getUser().getFullName() != null ? userDetails.getUser().getFullName() : "Driver")
+                    .fullName(java.util.Objects.toString(userDetails.getUser().getFullName(), "").replaceFirst("^Driver [(][0-9]+[)]$", ""))
                     .phone(userDetails.getUser().getPhone())
                     .email(userDetails.getUser().getEmail())
                     .status("DRAFT")
@@ -118,14 +126,8 @@ public class DriverProfileController {
             log.info("Created draft Driver profile for user ID {}", userDetails.getId());
         }
 
-        if (driver != null) {
-            if (driver.getSelectedRole() == null) {
-                if ("FLEET".equalsIgnoreCase(driver.getOperationType())) {
-                    driver.setSelectedRole("FLEET_OWNER");
-                } else {
-                    driver.setSelectedRole("DRIVER");
-                }
-            }
+        if (driver.getSelectedRole() == null && !"DRAFT".equalsIgnoreCase(driver.getStatus())) {
+            driver.setSelectedRole(userDetails.getUser().getRole() == Role.CONTRACTOR ? "FLEET_OWNER" : "DRIVER");
         }
 
         if (driver != null) driver.setWorkEligible(canWork(driver));
@@ -146,14 +148,25 @@ public class DriverProfileController {
             return ResponseEntity.status(404).body(ApiResponse.error("Driver profile not found"));
         }
 
+        if (updateRequest.getEmail() != null) {
+            String error = driverEmail.validate(updateRequest.getEmail(), existing.getPhone());
+            if (error != null) return ResponseEntity.badRequest().body(ApiResponse.error(error));
+            updateRequest.setEmail(updateRequest.getEmail().trim().toLowerCase(java.util.Locale.ROOT));
+        }
         // Permitted self updates ONLY
-        if (updateRequest.getFullName() != null) existing.setFullName(updateRequest.getFullName());
+        if (updateRequest.getFullName() != null) {
+            String name = updateRequest.getFullName().strip();
+            if (name.isEmpty() || name.length() > 100 || name.matches("Driver [(][0-9]+[)]"))
+                return ResponseEntity.badRequest().body(ApiResponse.error("Enter your full name"));
+            updateRequest.setFullName(name);
+            existing.setFullName(name);
+        }
         if (updateRequest.getEmail() != null) existing.setEmail(updateRequest.getEmail());
         if (updateRequest.getLicenseNumber() != null) existing.setLicenseNumber(updateRequest.getLicenseNumber());
         if (updateRequest.getAadhaarNumber() != null) existing.setAadhaarNumber(updateRequest.getAadhaarNumber());
         if (updateRequest.getExperience() != null) existing.setExperience(updateRequest.getExperience());
         if (updateRequest.getOperationType() != null) existing.setOperationType(updateRequest.getOperationType());
-        if (updateRequest.getSelectedRole() != null) existing.setSelectedRole(updateRequest.getSelectedRole());
+        if ("DRAFT".equalsIgnoreCase(existing.getStatus()) && updateRequest.getSelectedRole() != null) existing.setSelectedRole(updateRequest.getSelectedRole());
         if (updateRequest.getVehicleTypeId() != null) {
             var option = vehicleCatalog.active().stream().filter(o ->
                     o.type().equals(updateRequest.getVehicleTypeId())
@@ -182,7 +195,7 @@ public class DriverProfileController {
             if (updateRequest.getFullName() != null) pa.setFullName(updateRequest.getFullName());
             if (updateRequest.getEmail() != null) pa.setEmail(updateRequest.getEmail());
             if (updateRequest.getOperationType() != null) pa.setOperationType(updateRequest.getOperationType());
-            if (updateRequest.getSelectedRole() != null) pa.setSelectedRole(updateRequest.getSelectedRole());
+            if (updateRequest.getSelectedRole() != null) pa.setSelectedRole(existing.getSelectedRole());
             partnerApprovalRepository.save(pa);
         });
 
@@ -218,7 +231,7 @@ public class DriverProfileController {
             else if (body.containsKey("accuracy")) effectiveAcc = Double.valueOf(body.get("accuracy").toString());
         }
 
-        if (effectiveLat == null || effectiveLng == null || effectiveLat < -90 || effectiveLat > 90 || effectiveLng < -180 || effectiveLng > 180) {
+        if (effectiveLat == null || effectiveLng == null || !Double.isFinite(effectiveLat) || !Double.isFinite(effectiveLng) || effectiveLat < -90 || effectiveLat > 90 || effectiveLng < -180 || effectiveLng > 180) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Invalid GPS coordinates"));
         }
 
@@ -232,8 +245,12 @@ public class DriverProfileController {
             driver.setLocationUpdatedAt(LocalDateTime.now());
             driverRepository.save(driver);
 
-            // Broadcast real-time location to active observers
-            webSocketNotificationService.broadcastDriverStatus(driver.getId(), driver.getUserId(), Boolean.TRUE.equals(driver.getIsOnline()), driver.getSelectedVehicleType(), effectiveLat, effectiveLng);
+            for (var trip : bookingRepository.findAllByDriverIdAndStatusIn(driver.getId(),
+                    java.util.List.of("ASSIGNED","ACCEPTED","DRIVER_ON_THE_WAY","ARRIVED","STARTED","IN_PROGRESS"))) {
+                webSocketNotificationService.sendBookingEventToUser(trip.getCustomerId(), "DRIVER_LOCATION_UPDATED",
+                    java.util.Map.of("bookingId", trip.getId(), "driverLatitude", effectiveLat,
+                            "driverLongitude", effectiveLng, "locationUpdatedAt", driver.getLocationUpdatedAt()));
+            }
         }
 
         return ResponseEntity.ok(ApiResponse.success("Location updated successfully"));
@@ -270,7 +287,7 @@ public class DriverProfileController {
             }
         }
 
-        if (!canWork(driver)) {
+        if (Boolean.TRUE.equals(targetOnline) && !canWork(driver)) {
             return ResponseEntity.status(403).body(ApiResponse.error("Driver and vehicle approval are required."));
         }
         driver.setIsOnline(targetOnline);
@@ -492,6 +509,25 @@ public class DriverProfileController {
         return ResponseEntity.ok(ApiResponse.success("Active job retrieved", active));
     }
 
+    @PostMapping("/bookings/{id}/stop-completed")
+    @Transactional
+    public ResponseEntity<ApiResponse<Boolean>> finishStop(@PathVariable Long id,
+            @AuthenticationPrincipal CustomUserDetails caller) {
+        var driver = caller == null ? null : driverRepository.findByUserId(caller.getId()).orElse(null);
+        var trip = bookingRepository.lockById(id).orElse(null);
+        if (trip == null || driver == null || !driver.getId().equals(trip.getDriverId()))
+            return ResponseEntity.notFound().build();
+        if (!java.util.List.of("STARTED","IN_PROGRESS").contains(trip.getStatus()) || trip.getStopLatitude() == null)
+            return ResponseEntity.status(409).body(ApiResponse.error("No stop on this active trip"));
+        if (!Boolean.TRUE.equals(trip.getStopReached())) {
+            trip.setStopReached(true);
+            bookingRepository.save(trip);
+            webSocketNotificationService.sendBookingEventToUser(trip.getCustomerId(), "STOP_COMPLETED",
+                    java.util.Map.of("bookingId", id));
+        }
+        return ResponseEntity.ok(ApiResponse.success("Stop completed", true));
+    }
+
     @PostMapping("/bookings/{id}/arriving")
     @Transactional
     public ResponseEntity<ApiResponse<com.jcbbooking.model.Booking>> markArriving(
@@ -502,11 +538,13 @@ public class DriverProfileController {
             return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized driver"));
         }
 
-        com.jcbbooking.model.Booking booking = bookingRepository.findById(id).orElse(null);
+        com.jcbbooking.model.Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null || !driver.getId().equals(booking.getDriverId())) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN).body(ApiResponse.error("Booking not assigned to authenticated driver"));
         }
 
+        if (!List.of("ACCEPTED","ASSIGNED","DRIVER_ON_THE_WAY").contains(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Pickup is no longer available"));
         booking.setStatus("DRIVER_ON_THE_WAY");
         com.jcbbooking.model.Booking saved = bookingRepository.save(booking);
         webSocketNotificationService.sendBookingLifecycleEvent(id, "DRIVER_ON_THE_WAY", Map.of("bookingId", id, "status", "DRIVER_ON_THE_WAY"));
@@ -524,11 +562,14 @@ public class DriverProfileController {
             return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized driver"));
         }
 
-        com.jcbbooking.model.Booking booking = bookingRepository.findById(id).orElse(null);
+        com.jcbbooking.model.Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null || !driver.getId().equals(booking.getDriverId())) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN).body(ApiResponse.error("Booking not assigned to authenticated driver"));
         }
 
+        if ("ARRIVED".equals(booking.getStatus())) return ResponseEntity.ok(ApiResponse.success("Already arrived",booking));
+        if (!List.of("ACCEPTED","ASSIGNED","DRIVER_ON_THE_WAY").contains(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Pickup is no longer available"));
         booking.setStatus("ARRIVED");
         booking.setDriverArrivedAt(LocalDateTime.now());
         com.jcbbooking.model.Booking saved = bookingRepository.save(booking);
@@ -557,11 +598,13 @@ public class DriverProfileController {
             return ResponseEntity.badRequest().body(ApiResponse.error("OTP is required to start the ride"));
         }
 
-        com.jcbbooking.model.Booking booking = bookingRepository.findById(id).orElse(null);
+        com.jcbbooking.model.Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null || !driver.getId().equals(booking.getDriverId())) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN).body(ApiResponse.error("Booking not assigned to authenticated driver"));
         }
 
+        if (!"ARRIVED".equals(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Mark arrival before verifying pickup"));
         // Check if OTP was already verified/used (One-time use protection)
         if (booking.getOtpVerifiedAt() != null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("OTP_ALREADY_USED: This OTP has already been verified for this booking"));
@@ -621,25 +664,18 @@ public class DriverProfileController {
             return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized driver"));
         }
 
-        com.jcbbooking.model.Booking booking = bookingRepository.findById(id).orElse(null);
+        com.jcbbooking.model.Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null || !driver.getId().equals(booking.getDriverId())) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN).body(ApiResponse.error("Booking not assigned to authenticated driver"));
         }
 
-        Double overrideFare = null;
-        if (body != null && body.containsKey("finalFare") && body.get("finalFare") != null) {
-            try {
-                overrideFare = Double.valueOf(body.get("finalFare").toString());
-            } catch (Exception ignored) {}
-        }
-
+        if ("COMPLETED".equals(booking.getStatus()))
+            return ResponseEntity.ok(ApiResponse.success("Ride already completed", booking));
+        if (!"STARTED".equals(booking.getStatus()) && !"IN_PROGRESS".equals(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Start the booking before completing it"));
         booking.setStatus("COMPLETED");
         booking.setRideCompletedAt(LocalDateTime.now());
-        if (overrideFare != null && overrideFare > 0.0) {
-            booking.setFinalFare(overrideFare);
-        } else if (booking.getFinalFare() == null || booking.getFinalFare() <= 0.0) {
-            booking.setFinalFare(booking.getTotalAmount());
-        }
+        booking.setFinalFare(booking.getTotalAmount());
         com.jcbbooking.model.Booking saved = bookingRepository.save(booking);
 
         // Update driver stats
@@ -694,7 +730,7 @@ public class DriverProfileController {
             return ResponseEntity.badRequest().body(ApiResponse.error("photoUrl is required"));
         }
 
-        com.jcbbooking.model.Booking booking = bookingRepository.findById(id).orElse(null);
+        com.jcbbooking.model.Booking booking = bookingRepository.lockById(id).orElse(null);
         if (booking == null || !driver.getId().equals(booking.getDriverId())) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN).body(ApiResponse.error("Booking not assigned to authenticated driver"));
         }

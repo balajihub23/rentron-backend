@@ -106,10 +106,10 @@ public class DriverAllocationAndConcurrencyTest {
                 .selectedVehicleType("SEDAN")
                 .build();
 
-        when(driverRepository.findAllByStatus("ACTIVE")).thenReturn(List.of());
+        when(driverRepository.onlineWithApprovedVehicle()).thenReturn(List.of());
 
-        // Offline driver won't even be returned by findAllByStatus("ACTIVE")
-        List<Driver> active = driverRepository.findAllByStatus("ACTIVE");
+        // Offline driver won't even be returned by onlineWithApprovedVehicle()
+        List<Driver> active = driverRepository.onlineWithApprovedVehicle();
         assertTrue(active.isEmpty());
     }
 
@@ -130,7 +130,7 @@ public class DriverAllocationAndConcurrencyTest {
                 .selectedVehicleType("SEDAN")
                 .build();
 
-        when(driverRepository.findAllByStatus("ACTIVE")).thenReturn(List.of(staleDriver));
+        when(driverRepository.onlineWithApprovedVehicle()).thenReturn(List.of(staleDriver));
         ProductAvailabilityStrategy mockStrategy = mock(ProductAvailabilityStrategy.class);
         when(strategyFactory.getStrategy(any())).thenReturn(mockStrategy);
 
@@ -212,6 +212,7 @@ public class DriverAllocationAndConcurrencyTest {
         when(bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(100L))
                 .thenReturn(List.of(offerDriver1, offerDriver2));
 
+        when(driverRepository.lockById(101L)).thenReturn(Optional.of(Driver.builder().id(101L).userId(201L).build()));
         boolean acceptedDriver1 = assignmentService.acceptBookingOffer(100L, "DRIVER", 101L, 201L);
         assertTrue(acceptedDriver1);
         assertEquals("ACCEPTED", offerDriver1.getStatus());
@@ -222,6 +223,7 @@ public class DriverAllocationAndConcurrencyTest {
         when(bookingRepository.assignDriverAtomically(eq(100L), eq(102L), any(), eq("ASSIGNED"), any()))
                 .thenReturn(0);
 
+        when(driverRepository.lockById(102L)).thenReturn(Optional.of(Driver.builder().id(102L).userId(202L).build()));
         boolean acceptedDriver2 = assignmentService.acceptBookingOffer(100L, "DRIVER", 102L, 202L);
         assertFalse(acceptedDriver2);
         verify(webSocketNotificationService).sendBookingEventToUser(eq(10L), eq("DRIVER_ASSIGNED"), any());
@@ -256,7 +258,7 @@ public class DriverAllocationAndConcurrencyTest {
         assignmentService.startAutoAssignmentProcess(100L);
 
         // Booking is already ASSIGNED, so no candidate search should be performed
-        verify(driverRepository, never()).findAllByStatus(anyString());
+        verify(driverRepository, never()).onlineWithApprovedVehicle();
     }
 
     @Test
@@ -318,6 +320,7 @@ public class DriverAllocationAndConcurrencyTest {
         // Driver already has an active ongoing booking
         when(bookingRepository.existsByDriverIdAndStatusIn(eq(101L), anyList())).thenReturn(true);
 
+        when(driverRepository.lockById(101L)).thenReturn(Optional.of(driver101));
         boolean accepted = assignmentService.acceptBookingOffer(100L, "DRIVER", 101L, 201L);
 
         assertFalse(accepted);
@@ -375,7 +378,7 @@ public class DriverAllocationAndConcurrencyTest {
 
         // Status transition failed, so auto-assignment must NOT be started
         verify(bookingRepository).transitionStatusIfMatches(300L, "SEARCHING_DRIVER", "SCHEDULED");
-        verify(driverRepository, never()).findAllByStatus(anyString());
+        verify(driverRepository, never()).onlineWithApprovedVehicle();
         assertEquals("SCHEDULED", scheduledBooking.getStatus());
     }
 
@@ -457,7 +460,7 @@ public class DriverAllocationAndConcurrencyTest {
         when(bookingSettingRepository.findBySettingKey("DEFAULT_SETTINGS")).thenReturn(Optional.of(defaultSettings));
         when(bookingRepository.finishUnmatchedSearch(100L)).thenReturn(1,0);
         assignmentService.startAutoAssignmentProcess(100L);
-        verify(driverRepository,times(4)).findAllByStatus("ACTIVE");
+        verify(driverRepository,times(3)).onlineWithApprovedVehicle();
         assignmentService.startAutoAssignmentProcess(100L);
         verify(webSocketNotificationService).sendAdminAssignmentFailedNotification(argThat(m -> Long.valueOf(100).equals(m.get("bookingId"))));
         verify(webSocketNotificationService).sendBookingEventToUser(eq(10L),eq("NO_DRIVER_AVAILABLE"),anyMap());

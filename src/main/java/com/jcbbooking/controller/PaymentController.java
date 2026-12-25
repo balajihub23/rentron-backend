@@ -13,6 +13,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+import com.jcbbooking.security.CustomUserDetails;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
@@ -32,28 +34,67 @@ public class PaymentController {
     private final com.jcbbooking.repository.DriverRepository driverRepository;
     private final com.jcbbooking.websocket.WebSocketNotificationService webSocketNotificationService;
 
+    private final com.jcbbooking.service.RazorpayGateway gateway;
+
+    private boolean assigned(Booking b, CustomUserDetails caller) {
+        return caller != null && b.getDriverId() != null && driverRepository.findByUserId(caller.getId())
+                .map(d -> b.getDriverId().equals(d.getId())).orElse(false);
+    }
+
+    private boolean canPay(Booking b, CustomUserDetails caller) {
+        return caller != null && (caller.getId().equals(b.getCustomerId()) || assigned(b,caller))
+                && List.of("STARTED","IN_PROGRESS","COMPLETED","ASSIGNED","ARRIVED","DRIVER_ON_THE_WAY").contains(b.getStatus());
+    }
+
+    private long amount(Booking b) {
+        Double fare = b.getFinalFare() != null && b.getFinalFare() > 0 ? b.getFinalFare() : b.getTotalAmount();
+        return fare == null ? 0 : Math.round(fare * 100);
+    }
+
+    private boolean configured(BookingSetting settings) {
+        return settings.getKeyId() != null && !settings.getKeyId().isBlank() && settings.getKeySecret() != null
+                && !settings.getKeySecret().isBlank() && !"******".equals(settings.getKeySecret());
+    }
+
+    @Transactional
     @PostMapping("/create-order")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createRazorpayOrder(@RequestBody Map<String, Object> request) {
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createRazorpayOrder(@RequestBody Map<String, Object> request, @AuthenticationPrincipal CustomUserDetails caller) {
         Long bookingId = Long.valueOf(request.get("bookingId").toString());
         log.info("REST request to create Razorpay payment order for booking ID {}", bookingId);
 
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        Booking booking = bookingRepository.lockById(bookingId).orElse(null);
         if (booking == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Booking not found"));
         }
 
+        if (!canPay(booking,caller)) return ResponseEntity.status(403).body(ApiResponse.error("Payment unavailable"));
+        if ("PAID".equals(booking.getPaymentStatus())) return ResponseEntity.status(409).body(ApiResponse.error("Already paid"));
         BookingSetting settings = bookingAssignmentService.getOrInitSettings();
-
-        // Calculate amount in paise (1 INR = 100 paise)
-        long amountInPaise = Math.round((booking.getTotalAmount() != null ? booking.getTotalAmount() : 0.0) * 100);
-
-        String razorpayOrderId = "order_rzp_" + bookingId + "_" + System.currentTimeMillis();
+        int tip = request.get("tip") instanceof Integer value ? value : 0;
+        if (!List.of(0,20,30,50).contains(tip) || (tip > 0 &&
+                (!caller.getId().equals(booking.getCustomerId()) || !"COMPLETED".equals(booking.getStatus()))))
+            return ResponseEntity.badRequest().body(ApiResponse.error("Invalid gratuity"));
+        long amountInPaise = amount(booking) + tip * 100L;
+        String currency = settings.getCurrency() == null ? "INR" : settings.getCurrency();
+        if (!configured(settings) || amountInPaise <= 0)
+            return ResponseEntity.status(503).body(ApiResponse.error("Online checkout is unavailable"));
+        if (booking.getGatewayOrderId() == null || !Long.valueOf(amountInPaise).equals(booking.getGatewayAmount())) {
+            try {
+                booking.setGatewayOrderId(gateway.order(settings, amountInPaise, currency, bookingId));
+            } catch (RuntimeException ex) {
+                return ResponseEntity.status(502).body(ApiResponse.error("Unable to create payment order"));
+            }
+            booking.setGatewayAmount(amountInPaise);
+            booking.setCheckoutTip(tip);
+            bookingRepository.save(booking);
+        }
+        String razorpayOrderId = booking.getGatewayOrderId();
 
         Map<String, Object> responseData = new HashMap<>();
         responseData.put("orderId", razorpayOrderId);
         responseData.put("amount", amountInPaise);
         responseData.put("currency", settings.getCurrency() != null ? settings.getCurrency() : "INR");
-        responseData.put("keyId", settings.getKeyId() != null ? settings.getKeyId() : "rzp_test_mGa2SfsXusZ9u7");
+        responseData.put("keyId", settings.getKeyId());
         responseData.put("bookingNumber", booking.getBookingNumber());
 
         return ResponseEntity.ok(ApiResponse.success("Razorpay payment order created successfully", responseData));
@@ -61,7 +102,7 @@ public class PaymentController {
 
     @PostMapping("/verify-signature")
     @Transactional
-    public ResponseEntity<ApiResponse<String>> verifyPaymentSignature(@RequestBody Map<String, String> payload) {
+    public ResponseEntity<ApiResponse<String>> verifyPaymentSignature(@RequestBody Map<String, String> payload, @AuthenticationPrincipal CustomUserDetails caller) {
         Long bookingId = Long.valueOf(payload.get("bookingId"));
         String razorpayOrderId = payload.get("razorpayOrderId");
         String razorpayPaymentId = payload.get("razorpayPaymentId");
@@ -69,21 +110,29 @@ public class PaymentController {
 
         log.info("REST request to verify Razorpay payment signature for booking ID {}", bookingId);
 
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        Booking booking = bookingRepository.lockById(bookingId).orElse(null);
         if (booking == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Booking not found"));
         }
 
+        if (!canPay(booking,caller)) return ResponseEntity.status(403).body(ApiResponse.error("Payment unavailable"));
+        if (razorpayOrderId == null || !razorpayOrderId.equals(booking.getGatewayOrderId())
+                || razorpayPaymentId == null || razorpayPaymentId.isBlank()
+                || booking.getGatewayAmount() == null)
+            return ResponseEntity.badRequest().body(ApiResponse.error("Payment order mismatch"));
         // Replay Protection / Idempotency check (Task 9)
         if ("PAID".equalsIgnoreCase(booking.getPaymentStatus())) {
-            log.info("Payment for booking ID {} already marked as PAID (replay protection)", bookingId);
+            if (!razorpayPaymentId.equals(booking.getGatewayPaymentId())) return ResponseEntity.status(409).body(ApiResponse.error("Already settled"));
             return ResponseEntity.ok(ApiResponse.success("Payment already verified (idempotent)", razorpayPaymentId));
         }
 
         BookingSetting settings = bookingAssignmentService.getOrInitSettings();
         String secret = settings.getKeySecret();
 
-        boolean isValid = true;
+        int tip = booking.getCheckoutTip() == null ? 0 : booking.getCheckoutTip();
+        if (booking.getGatewayAmount() != amount(booking) + tip * 100L)
+            return ResponseEntity.status(409).body(ApiResponse.error("Fare changed. Check the payment order."));
+        boolean isValid = false;
         if (secret != null && !secret.isEmpty() && !"******".equals(secret) && razorpaySignature != null) {
             isValid = verifyHmacSha256(razorpayOrderId + "|" + razorpayPaymentId, secret, razorpaySignature);
         }
@@ -94,27 +143,32 @@ public class PaymentController {
             return ResponseEntity.badRequest().body(ApiResponse.error("Invalid Razorpay payment signature"));
         }
 
-        // Mark payment as PAID & confirm booking or complete ride
+        try {
+            if (!gateway.captured(settings, razorpayPaymentId, razorpayOrderId, booking.getGatewayAmount(),
+                    settings.getCurrency() == null ? "INR" : settings.getCurrency()))
+                return ResponseEntity.status(409).body(ApiResponse.error("Payment capture pending. Check payment status before retrying."));
+        } catch (RuntimeException ex) {
+            return ResponseEntity.status(502).body(ApiResponse.error("Payment check unavailable. Retry verification later."));
+        }
+        if (tip > 0) {
+            booking.setDriverTip((booking.getDriverTip() == null ? 0 : booking.getDriverTip()) + tip);
+            booking.setDriverAmount((booking.getDriverAmount() == null ? 0 : booking.getDriverAmount()) + tip);
+            booking.setTotalAmount(booking.getTotalAmount() + tip);
+            booking.setFinalFare(booking.getGatewayAmount() / 100.0);
+        }
+        booking.setGatewayPaymentId(razorpayPaymentId);
         booking.setPaymentStatus("PAID");
         booking.setPaymentMethod("ONLINE");
-
-        if ("STARTED".equalsIgnoreCase(booking.getStatus()) || "IN_PROGRESS".equalsIgnoreCase(booking.getStatus()) || "ARRIVED".equalsIgnoreCase(booking.getStatus())) {
+        boolean finishing = assigned(booking, caller) && List.of("STARTED","IN_PROGRESS").contains(booking.getStatus());
+        if (finishing) {
             booking.setStatus("COMPLETED");
             booking.setRideCompletedAt(java.time.LocalDateTime.now());
-            if (booking.getFinalFare() == null || booking.getFinalFare() <= 0.0) {
-                booking.setFinalFare(booking.getTotalAmount());
-            }
-        } else if ("PENDING".equalsIgnoreCase(booking.getStatus()) && booking.getScheduledPickupAt() != null
-                && booking.getScheduledPickupAt().isAfter(java.time.LocalDateTime.now())) {
-            booking.setStatus("SCHEDULED");
-        } else if ("PENDING".equalsIgnoreCase(booking.getStatus())) {
-            booking.setStatus("CONFIRMED");
-            bookingAssignmentService.startAutoAssignmentProcess(bookingId);
+            booking.setFinalFare(booking.getTotalAmount());
         }
         Booking saved = bookingRepository.save(booking);
 
         // Update driver stats if completing ride
-        if ("COMPLETED".equalsIgnoreCase(saved.getStatus()) && saved.getDriverId() != null) {
+        if (finishing && saved.getDriverId() != null) {
             driverRepository.findById(saved.getDriverId()).ifPresent(driver -> {
                 driver.setTotalJobs((driver.getTotalJobs() != null ? driver.getTotalJobs() : 0) + 1);
                 double prev = driver.getTotalEarnings() != null ? driver.getTotalEarnings() : 0.0;
@@ -143,15 +197,20 @@ public class PaymentController {
 
     @PostMapping("/cash-received")
     @Transactional
-    public ResponseEntity<ApiResponse<Booking>> confirmCashPaymentReceived(@RequestBody Map<String, Object> body) {
+    public ResponseEntity<ApiResponse<Booking>> confirmCashPaymentReceived(@RequestBody Map<String, Object> body, @AuthenticationPrincipal CustomUserDetails caller) {
         Long bookingId = Long.valueOf(body.get("bookingId").toString());
         log.info("REST request to confirm cash payment received for booking ID {}", bookingId);
 
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        Booking booking = bookingRepository.lockById(bookingId).orElse(null);
         if (booking == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Booking not found"));
         }
 
+        if (!assigned(booking,caller)) return ResponseEntity.status(403).body(ApiResponse.error("Assigned driver required"));
+        if ("PAID".equals(booking.getPaymentStatus())) return ResponseEntity.ok(ApiResponse.success("Already paid", booking));
+        boolean finishing = !"COMPLETED".equals(booking.getStatus());
+        if (finishing && !List.of("STARTED","IN_PROGRESS").contains(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Start the trip before collecting cash"));
         booking.setPaymentStatus("PAID");
         booking.setPaymentMethod("CASH");
         if (!"COMPLETED".equalsIgnoreCase(booking.getStatus())) {
@@ -164,7 +223,7 @@ public class PaymentController {
         Booking saved = bookingRepository.save(booking);
 
         // Update driver stats
-        if (saved.getDriverId() != null) {
+        if (finishing && saved.getDriverId() != null) {
             driverRepository.findById(saved.getDriverId()).ifPresent(driver -> {
                 driver.setTotalJobs((driver.getTotalJobs() != null ? driver.getTotalJobs() : 0) + 1);
                 double prev = driver.getTotalEarnings() != null ? driver.getTotalEarnings() : 0.0;
@@ -189,6 +248,7 @@ public class PaymentController {
         return ResponseEntity.ok(ApiResponse.success("Cash payment confirmed and ride completed", saved));
     }
 
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @GetMapping("/admin/transactions")
     public ResponseEntity<ApiResponse<Map<String, Object>>> getAdminTransactions() {
         List<Booking> bookings = bookingRepository.findAll();
@@ -231,13 +291,14 @@ public class PaymentController {
         return ResponseEntity.ok(ApiResponse.success("Admin transactions retrieved successfully", responseData));
     }
 
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @PutMapping("/admin/transactions/{bookingId}/status")
     @Transactional
     public ResponseEntity<ApiResponse<Booking>> updatePaymentStatus(
             @PathVariable Long bookingId,
             @RequestParam String status) {
 
-        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        Booking booking = bookingRepository.lockById(bookingId).orElse(null);
         if (booking == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Booking not found"));
         }
@@ -260,7 +321,7 @@ public class PaymentController {
             for (byte b : hash) {
                 sb.append(String.format("%02x", b));
             }
-            return sb.toString().equals(expectedSignature);
+            return java.security.MessageDigest.isEqual(sb.toString().getBytes(StandardCharsets.US_ASCII), expectedSignature.getBytes(StandardCharsets.US_ASCII));
         } catch (Exception e) {
             log.error("HMAC SHA256 calculation failed: {}", e.getMessage());
             return false;

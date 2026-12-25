@@ -43,7 +43,12 @@ public class OtpVerification {
     private LocalDateTime blockedUntil;
 
     @Transient
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @ToString.Exclude
     private String rawCode;
+
+    @Transient
+    private boolean smsAccepted;
 
     @CreationTimestamp
     @Column(name = "created_at", nullable = false, updatable = false, columnDefinition = "TIMESTAMP DEFAULT CURRENT_TIMESTAMP")

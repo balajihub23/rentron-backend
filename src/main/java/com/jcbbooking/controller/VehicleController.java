@@ -26,7 +26,7 @@ public class VehicleController {
 
     private final VehicleService vehicleService;
     private final DriverRepository driverRepository;
-    private final WebSocketNotificationService webSocketNotificationService;
+    private final com.jcbbooking.service.FleetService fleet;
 
     @GetMapping("/me")
     public ResponseEntity<Map<String, Object>> getMyVehicles(@AuthenticationPrincipal CustomUserDetails userDetails) {
@@ -178,36 +178,28 @@ public class VehicleController {
         return ResponseEntity.ok(response);
     }
 
-    @PostMapping("/{id}/invite-operator")
-    public ResponseEntity<Map<String, Object>> inviteOperator(
-            @PathVariable Long id,
-            @RequestBody Map<String, Object> body) {
-        String phone = body != null && body.containsKey("phone") ? String.valueOf(body.get("phone")).trim() : "";
-        if (phone.isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Phone number is required"));
+
+    @GetMapping("/fleet")
+    public ResponseEntity<?> fleet(@AuthenticationPrincipal CustomUserDetails principal) {
+        if (principal == null) return ResponseEntity.status(401).build();
+        return ResponseEntity.ok(fleet.list(principal.getId()));
+    }
+
+    @GetMapping("/fleet/{id}/operator")
+    public ResponseEntity<?> operatorDetail(@AuthenticationPrincipal CustomUserDetails principal, @PathVariable Long id) {
+        if (principal == null) return ResponseEntity.status(401).build();
+        return ResponseEntity.of(fleet.detail(principal.getId(), id));
+    }
+
+    @PostMapping("/{id}/{action:invite-operator|accept-operator|decline-operator|release-operator}")
+    public ResponseEntity<?> assignment(@AuthenticationPrincipal CustomUserDetails principal,
+            @PathVariable Long id, @PathVariable String action, @RequestBody(required=false) Map<String,String> request) {
+        if (principal == null) return ResponseEntity.status(401).build();
+        try {
+            fleet.change(principal.getId(), id, action, request == null ? "" : request.getOrDefault("email", request.getOrDefault("phone", "")));
+            return ResponseEntity.ok(Map.of("success", true));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", ex.getMessage()));
         }
-
-        Vehicle vehicle = vehicleService.getVehicleById(id).orElse(null);
-        String vehicleName = vehicle != null ? vehicle.getVehicleName() : "JCB Equipment";
-        String regNum = vehicle != null ? vehicle.getRegNumber() : "";
-
-        Map<String, Object> wsPayload = new HashMap<>();
-        wsPayload.put("type", "OPERATOR_INVITATION");
-        wsPayload.put("vehicleId", id);
-        wsPayload.put("vehicleName", vehicleName);
-        wsPayload.put("regNumber", regNum);
-        wsPayload.put("phone", phone);
-        wsPayload.put("message", "You have been invited to operate vehicle: " + vehicleName + " (" + regNum + ")");
-        wsPayload.put("timestamp", System.currentTimeMillis());
-
-        webSocketNotificationService.sendOperatorInvitationToDriver(phone, wsPayload);
-
-        log.info("Sent WebSocket operator invitation for vehicle {} to phone {}", id, phone);
-
-        Map<String, Object> response = new HashMap<>();
-        response.put("success", true);
-        response.put("message", "WebSocket & Push Notification invitation sent successfully to " + phone);
-        response.put("data", wsPayload);
-        return ResponseEntity.ok(response);
     }
 }

@@ -365,18 +365,17 @@ public class DriverController {
         }
 
         // Query real drivers from database only (NO mock data overwrite)
-        List<Driver> activeDrivers = driverRepository.findAllByStatus("ACTIVE");
+        List<Driver> activeDrivers = driverRepository.onlineWithApprovedVehicle();
         java.util.List<java.util.Map<String, Object>> result = new java.util.ArrayList<>();
 
         var catalog = vehicleCatalog.active();
         var products = productRepository.findAll();
+        var busy = bookingRepository.busyDriverIds();
         for (Driver d : activeDrivers) {
-            if (d.getLocationUpdatedAt() == null || d.getLocationUpdatedAt().isBefore(threshold)) continue;
-            if (!Boolean.TRUE.equals(d.getIsOnline()) || bookingRepository.existsByDriverIdAndStatusIn(d.getId(),
-                    List.of("ASSIGNED","ACCEPTED","DRIVER_ON_THE_WAY","ARRIVED","STARTED","IN_PROGRESS"))) {
-                continue;
-            }
+            if (d.getLocationUpdatedAt() == null || d.getLocationUpdatedAt().isBefore(threshold)
+                    || !Boolean.TRUE.equals(d.getIsOnline()) || busy.contains(d.getId())) continue;
             if (d.getLatitude() != null && d.getLongitude() != null) {
+                if (com.jcbbooking.util.HaversineDistanceUtil.calculateDistanceKm(latitude, longitude, d.getLatitude(), d.getLongitude()) > effectiveRadius) continue;
                 var eligibleProducts = products.stream().filter(p -> com.jcbbooking.service.VehicleCatalog.eligible(
                         catalog, d, p, null, null)).map(p -> p.getId()).toList();
                 if (productId != null ? eligibleProducts.contains(productId) :
@@ -385,30 +384,19 @@ public class DriverController {
                     if (dist <= effectiveRadius) {
                         java.util.Map<String, Object> item = new java.util.HashMap<>();
                         item.put("driverId", d.getId());
-                        item.put("userId", d.getUserId());
-                        item.put("fullName", d.getFullName());
+
                         item.put("eligibleProductIds", eligibleProducts);
                         var option = catalog.stream().filter(o -> o.matches(d)).findFirst().orElse(null);
                         item.put("vehicleModelId", option == null ? null : option.model());
                         item.put("vehicleSubModelId", option == null ? null : option.sub());
                         item.put("rating", d.getRating() != null ? d.getRating() : 4.8);
-                        item.put("latitude", d.getLatitude());
-                        item.put("longitude", d.getLongitude());
+                        item.put("latitude", Math.round(d.getLatitude() * 1000.0) / 1000.0);
+                        item.put("longitude", Math.round(d.getLongitude() * 1000.0) / 1000.0);
                         item.put("distanceKm", Math.round(dist * 100.0) / 100.0);
                         item.put("selectedVehicleType", d.getSelectedVehicleType());
                         item.put("selectedMachineryModel", d.getSelectedMachineryModel());
                         item.put("isOnline", d.getIsOnline() != null ? d.getIsOnline() : true);
 
-                        if (d.getId() != null) {
-                            List<com.jcbbooking.model.Vehicle> vList = vehicleRepository.findByDriverIdOrderByCreatedAtDesc(d.getId());
-                            com.jcbbooking.model.Vehicle activeVehicle = vList.stream().filter(v -> Boolean.TRUE.equals(v.getIsActive())).findFirst().orElse(null);
-                            if (activeVehicle != null) {
-                                item.put("activeVehicleId", activeVehicle.getId());
-                                item.put("regNumber", activeVehicle.getRegNumber());
-                                item.put("vehicleName", activeVehicle.getVehicleName());
-                                item.put("category", activeVehicle.getCategory());
-                            }
-                        }
                         result.add(item);
                     }
                 }

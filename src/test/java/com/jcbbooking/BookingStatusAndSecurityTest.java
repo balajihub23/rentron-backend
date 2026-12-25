@@ -134,7 +134,11 @@ public class BookingStatusAndSecurityTest {
     @DisplayName("20. Duplicate payment verification returns idempotent success without duplicate dispatch")
     void testDuplicatePaymentReplayProtection() {
         sampleBooking.setPaymentStatus("PAID");
-        when(bookingRepository.findById(1L)).thenReturn(Optional.of(sampleBooking));
+        sampleBooking.setStatus("STARTED");
+        sampleBooking.setGatewayOrderId("order_123");
+        sampleBooking.setGatewayAmount(50000L);
+        sampleBooking.setGatewayPaymentId("pay_456");
+        when(bookingRepository.lockById(1L)).thenReturn(Optional.of(sampleBooking));
 
         Map<String, String> payload = Map.of(
                 "bookingId", "1",
@@ -143,7 +147,7 @@ public class BookingStatusAndSecurityTest {
                 "razorpaySignature", "sig_789"
         );
 
-        ResponseEntity<ApiResponse<String>> response = paymentController.verifyPaymentSignature(payload);
+        ResponseEntity<ApiResponse<String>> response = paymentController.verifyPaymentSignature(payload, customerDetails1);
 
         assertEquals(HttpStatus.OK, response.getStatusCode());
         assertTrue(response.getBody().isSuccess());
@@ -160,7 +164,11 @@ public class BookingStatusAndSecurityTest {
                 .keySecret("actual_secret_key_12345")
                 .build();
         when(bookingAssignmentService.getOrInitSettings()).thenReturn(setting);
-        when(bookingRepository.findById(1L)).thenReturn(Optional.of(sampleBooking));
+        sampleBooking.setStatus("STARTED");
+        sampleBooking.setGatewayOrderId("order_123");
+        sampleBooking.setGatewayAmount(50000L);
+        sampleBooking.setGatewayPaymentId("pay_456");
+        when(bookingRepository.lockById(1L)).thenReturn(Optional.of(sampleBooking));
 
         Map<String, String> payload = Map.of(
                 "bookingId", "1",
@@ -169,7 +177,7 @@ public class BookingStatusAndSecurityTest {
                 "razorpaySignature", "invalid_bogus_signature"
         );
 
-        ResponseEntity<ApiResponse<String>> response = paymentController.verifyPaymentSignature(payload);
+        ResponseEntity<ApiResponse<String>> response = paymentController.verifyPaymentSignature(payload, customerDetails1);
 
         assertEquals(HttpStatus.BAD_REQUEST, response.getStatusCode());
         assertFalse(response.getBody().isSuccess());
@@ -270,5 +278,95 @@ public class BookingStatusAndSecurityTest {
 
         assertEquals(HttpStatus.FORBIDDEN, response.getStatusCode());
         assertFalse(response.getBody().isSuccess());
+    }
+
+    @Test
+    void onlyCustomerReceivesPickupCode() throws Exception {
+        var mapper = new tools.jackson.databind.ObjectMapper();
+        var context = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        try {
+            for (var caller : java.util.List.of(customerDetails1, customerDetails2, driverDetails1)) {
+                context.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        caller, null, caller.getAuthorities()));
+                var json = mapper.readTree(mapper.writeValueAsString(sampleBooking));
+                org.junit.jupiter.api.Assertions.assertEquals(caller == customerDetails1, "4521".equals(json.path("otp").asText()));
+            }
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
+    void cashConfirmationRetryCreditsOnce() {
+        sampleBooking.setStatus("IN_PROGRESS");
+        when(bookingRepository.lockById(1L)).thenReturn(Optional.of(sampleBooking));
+        when(driverRepository.findByUserId(201L)).thenReturn(Optional.of(sampleDriver1));
+        when(driverRepository.findById(11L)).thenReturn(Optional.of(sampleDriver1));
+        when(bookingRepository.save(sampleBooking)).thenReturn(sampleBooking);
+        for (int i = 0; i < 2; i++) {
+            var response = paymentController.confirmCashPaymentReceived(Map.of("bookingId", 1L), driverDetails1);
+            org.junit.jupiter.api.Assertions.assertEquals(200, response.getStatusCode().value());
+        }
+        verify(driverRepository, times(1)).save(sampleDriver1);
+        org.junit.jupiter.api.Assertions.assertEquals("COMPLETED", sampleBooking.getStatus());
+    }
+
+    @Mock private com.jcbbooking.service.PricingService pricingService;
+
+    @Test
+    void lateCancellationQuotesConfiguredFeeAndRequiresConsent() {
+        sampleBooking.setStatus("ARRIVED");
+        when(bookingRepository.findById(1L)).thenReturn(Optional.of(sampleBooking));
+        when(bookingRepository.lockById(1L)).thenReturn(Optional.of(sampleBooking));
+        Pricing price = new Pricing();
+        price.setCancellationFee(50.0);
+        when(pricingService.getPricingByProductId(sampleBooking.getProductId())).thenReturn(price);
+        assertEquals(50.0, bookingController.quoteCancellation(1L, customerDetails1).getBody().getData());
+        assertEquals(409, bookingController.cancelBooking(1L, 0.0, "Plans changed", customerDetails1).getStatusCode().value());
+        assertEquals("ARRIVED", sampleBooking.getStatus());
+    }
+
+    @Test
+    void reviewPreservesBookingNotesAndCannotBeRepeated() {
+        sampleBooking.setStatus("COMPLETED");
+        sampleBooking.setNotes("Gate 2");
+        when(bookingRepository.lockById(1L)).thenReturn(Optional.of(sampleBooking));
+        when(driverRepository.lockById(11L)).thenReturn(Optional.of(sampleDriver1));
+        Map<String,Object> review = Map.of("score", 4, "comment", "Good");
+        assertEquals(200, bookingController.rateDriver(1L, review, customerDetails1).getStatusCode().value());
+        assertEquals(409, bookingController.rateDriver(1L, review, customerDetails1).getStatusCode().value());
+        assertEquals("Gate 2", sampleBooking.getNotes());
+        assertEquals("Good", sampleBooking.getCustomerReview());
+        verify(driverRepository, times(1)).save(sampleDriver1);
+    }
+
+    @Mock private com.jcbbooking.repository.AddressRepository addresses;
+
+    @Test
+    void normalizedAddressCannotBeCreatedTwiceButCanBeEdited() {
+        var controller = new com.jcbbooking.controller.CustomerController(null, userRepository, addresses);
+        when(userRepository.lockAddressOwner(101L)).thenReturn(Optional.of(customerUser1));
+        Address first = Address.builder().id(7L).userId(101L).addressLine1("Main Road").build();
+        when(addresses.findAllByUserIdAndActiveTrue(101L)).thenReturn(java.util.List.of(first));
+        Address request = Address.builder().addressLine1("  MAIN   Road ").build();
+        assertEquals(409, controller.saveCustomerAddress(request, customerDetails1).getStatusCode().value());
+        verify(addresses, never()).save(any());
+        request.setId(7L);
+        when(addresses.save(any())).thenAnswer(i -> i.getArgument(0));
+        assertEquals(7L, controller.saveCustomerAddress(request, customerDetails1).getBody().getData().getId());
+    }
+
+    @Test
+    void locationIsSharedOnlyDuringTrip() {
+        when(bookingRepository.findById(1L)).thenReturn(Optional.of(sampleBooking));
+        when(driverRepository.findById(11L)).thenReturn(Optional.of(sampleDriver1));
+        sampleDriver1.setLatitude(13.0);
+        sampleBooking.setStatus("STARTED");
+        var active = bookingController.getLiveTracking(1L, customerDetails1).getBody().getData();
+        assertEquals(13.0, active.get("driverLatitude"));
+        sampleBooking.setStatus("COMPLETED");
+        var finished = bookingController.getLiveTracking(1L, customerDetails1).getBody().getData();
+        assertFalse(finished.containsKey("driverLatitude"));
+        assertFalse(finished.containsKey("driverPhone"));
     }
 }

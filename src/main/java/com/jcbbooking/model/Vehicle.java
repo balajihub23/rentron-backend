@@ -25,6 +25,14 @@ public class Vehicle {
     @Column(name = "driver_id")
     private Long driverId;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Long invitedDriverId;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @Column(unique = true)
+    private Long fleetOperatorId;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private LocalDateTime fleetAssignedAt;
+
     @Column(name = "vehicle_type_id")
     private Long vehicleTypeId;
 

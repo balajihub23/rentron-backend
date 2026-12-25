@@ -81,49 +81,40 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
                     if (token != null && jwtTokenProvider.validateToken(token)) {
                         try {
-                            String username = jwtTokenProvider.getUsernameFromJwt(token);
-                            UserDetails userDetails = userDetailsService.loadUserByUsername(username);
+                            UserDetails userDetails = userDetailsService.loadSession(jwtTokenProvider.getVerifiedClaims(token));
                             UsernamePasswordAuthenticationToken auth =
                                     new UsernamePasswordAuthenticationToken(userDetails, null, userDetails.getAuthorities());
                             accessor.setUser(auth);
-                            log.info("WebSocket STOMP connection authenticated successfully for user: {}", username);
+                            log.debug("STOMP session authenticated");
                         } catch (Exception e) {
-                            log.warn("Failed to set authenticated user on STOMP accessor: {}", e.getMessage());
+                            log.debug("STOMP session authentication failed");
+                            return null;
                         }
                     } else {
                         log.debug("STOMP CONNECT without valid JWT token (anonymous session)");
                     }
                 } else if (accessor != null && StompCommand.SUBSCRIBE.equals(accessor.getCommand())) {
                     String dest = accessor.getDestination();
-                    if (dest != null && (dest.startsWith("/topic/booking-offers/") || dest.startsWith("/topic/user-events/"))) {
-                        String targetId = dest.substring(dest.lastIndexOf('/') + 1);
-                        java.security.Principal principal = accessor.getUser();
-                        if (principal instanceof UsernamePasswordAuthenticationToken auth && auth.getPrincipal() instanceof com.jcbbooking.security.CustomUserDetails cud) {
-                            boolean isAdmin = cud.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
-                            boolean isAllowed = isAdmin || cud.getId().toString().equals(targetId);
-
-                            if (!isAllowed && dest.startsWith("/topic/booking-offers/")) {
-                                try {
-                                    Long targetDriverId = Long.parseLong(targetId);
-                                    com.jcbbooking.repository.DriverRepository driverRepo =
-                                            applicationContext.getBean(com.jcbbooking.repository.DriverRepository.class);
-                                    isAllowed = driverRepo.findByUserId(cud.getId())
-                                            .map(d -> d.getId().equals(targetDriverId))
-                                            .orElse(false);
-                                } catch (Exception e) {
-                                    log.debug("Error checking driver permission for topic {}: {}", dest, e.getMessage());
-                                }
-                            }
-
-                            if (!isAllowed) {
-                                log.warn("AccessDenied: User {} tried to subscribe to unauthorized topic: {}", cud.getId(), dest);
-                                throw new org.springframework.security.access.AccessDeniedException("Unauthorized subscription to topic " + dest);
-                            }
-                        } else {
-                            log.warn("AccessDenied: Anonymous connection tried to subscribe to private topic: {}", dest);
-                            throw new org.springframework.security.access.AccessDeniedException("Authentication required to subscribe to " + dest);
-                        }
+                    if (dest == null) return null;
+                    if ("/topic/drivers/status".equals(dest)) return message;
+                    if (!(accessor.getUser() instanceof UsernamePasswordAuthenticationToken auth)
+                            || !(auth.getPrincipal() instanceof com.jcbbooking.security.CustomUserDetails user)) return null;
+                    if (dest.startsWith("/topic/admin/"))
+                        return user.getUser().getRole() == com.jcbbooking.model.Role.ADMIN ? message : null;
+                    for (String prefix : List.of("/topic/user-events/", "/topic/booking-offers/", "/topic/support-messages/")) {
+                        if (dest.startsWith(prefix)) return dest.equals(prefix + user.getId()) ? message : null;
                     }
+                    if (dest.startsWith("/topic/booking/")) {
+                        long id;
+                        try { id = Long.parseLong(dest.substring("/topic/booking/".length())); }
+                        catch (NumberFormatException ex) { return null; }
+                        var booking = applicationContext.getBean(com.jcbbooking.repository.BookingRepository.class)
+                                .findById(id).orElse(null);
+                        if (booking == null || !user.getId().equals(booking.getCustomerId())) return null;
+                    } else if (dest.startsWith("/topic/") || dest.startsWith("/queue/")) return null;
+                } else if (accessor != null && StompCommand.SEND.equals(accessor.getCommand())) {
+                    String dest = accessor.getDestination();
+                    if (accessor.getUser() == null || dest == null || !dest.startsWith("/app/")) return null;
                 }
                 return message;
             }

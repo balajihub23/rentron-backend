@@ -155,12 +155,12 @@ public class BookingController {
                 return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.error("Unauthorized access to booking"));
             } else if (role == Role.DRIVER) {
                 Optional<Driver> drvOpt = driverRepository.findByUserId(userDetails.getId());
-                if (drvOpt.isEmpty() || (booking.getDriverId() != null && !booking.getDriverId().equals(drvOpt.get().getId()))) {
+                if (drvOpt.isEmpty() || !drvOpt.get().getId().equals(booking.getDriverId())) {
                     return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.error("Unauthorized access to booking"));
                 }
             } else if (role == Role.CONTRACTOR) {
                 Optional<Contractor> conOpt = contractorRepository.findByUserId(userDetails.getId());
-                if (conOpt.isEmpty() || (booking.getContractorId() != null && !booking.getContractorId().equals(conOpt.get().getId()))) {
+                if (conOpt.isEmpty() || !conOpt.get().getId().equals(booking.getContractorId())) {
                     return ResponseEntity.status(HttpStatus.FORBIDDEN).body(ApiResponse.error("Unauthorized access to booking"));
                 }
             }
@@ -234,18 +234,22 @@ public class BookingController {
             bookingRequest.setVehicleTypeId(match.get().type());
         }
 
+        if (userDetails == null || userDetails.getUser() == null)
+            return ResponseEntity.status(401).body(ApiResponse.error("Sign in before booking"));
+        bookingRequest.setId(null);
+        bookingRequest.setPaymentStatus("PENDING");
+        bookingRequest.setFinalFare(null);
+        bookingRequest.setDriverId(null);
         // Idempotency Validation (Task 5)
         if (bookingRequest.getIdempotencyKey() != null && !bookingRequest.getIdempotencyKey().trim().isEmpty()) {
             Optional<Booking> existing = bookingRepository.findByIdempotencyKey(bookingRequest.getIdempotencyKey().trim());
             if (existing.isPresent()) {
-                log.info("Idempotent booking hit for key {}", bookingRequest.getIdempotencyKey());
+                if (!userDetails.getId().equals(existing.get().getCustomerId())) return ResponseEntity.status(409).body(ApiResponse.error("Booking reference in use"));
                 return ResponseEntity.ok(ApiResponse.success("Booking already confirmed (idempotent)", existing.get()));
             }
         }
 
-        Long customerId = (userDetails != null && userDetails.getUser() != null)
-                ? userDetails.getId()
-                : (bookingRequest.getCustomerId() != null ? bookingRequest.getCustomerId() : 13L);
+        Long customerId = userDetails.getId();
         bookingRequest.setCustomerId(customerId);
 
         String bType = bookingRequest.getBookingType();
@@ -701,6 +705,12 @@ public class BookingController {
             @RequestParam String newStatus,
             @RequestParam(required = false) String reason,
             @AuthenticationPrincipal CustomUserDetails userDetails) {
+        if (userDetails != null && userDetails.getUser().getRole() == Role.CUSTOMER && "CANCELLED".equalsIgnoreCase(newStatus))
+            return cancelBooking(id, null, reason, userDetails);
+        return transition(id, newStatus, reason, userDetails);
+    }
+
+    private ResponseEntity<ApiResponse<Booking>> transition(Long id, String newStatus, String reason, CustomUserDetails userDetails) {
         log.info("REST request to update status of booking ID {} to {}", id, newStatus);
 
         Booking booking = bookingRepository.findById(id).orElse(null);
@@ -760,6 +770,9 @@ public class BookingController {
                     .body(ApiResponse.error("Invalid state transition from " + currentStatus + " to " + newStatus));
         }
 
+        if (userDetails == null || (userDetails.getUser().getRole() != Role.ADMIN &&
+                !(userDetails.getId().equals(booking.getCustomerId()) && "CANCELLED".equals(newStatus))))
+            return ResponseEntity.status(403).body(ApiResponse.error("Use the assigned driver's trip actions"));
         booking.setStatus(newStatus);
 
         // Record Timestamps & Reason
@@ -799,29 +812,49 @@ public class BookingController {
     @Transactional
     public ResponseEntity<ApiResponse<Booking>> cancelBooking(
             @PathVariable Long id,
+            @RequestParam(required = false) Double acceptedFee,
             @RequestParam(required = false) String reason,
             @AuthenticationPrincipal CustomUserDetails userDetails) {
-        log.info("REST request to cancel booking ID {}", id);
-
-        Booking booking = bookingRepository.findById(id).orElse(null);
-        if (booking != null && "SEARCHING_DRIVER".equalsIgnoreCase(booking.getStatus()) && booking.getDriverId() == null) {
-            log.info("Cancelling unaccepted search booking ID {}. Removing temporary search record.", id);
-            try {
-                bookingAssignmentRepository.deleteAllByBookingId(id);
-                bookingEventHistoryRepository.deleteAllByBookingId(id);
-                bookingRepository.deleteById(id);
-            } catch (Exception e) {
-                log.warn("Failed to delete unaccepted search booking ID {}: {}", id, e.getMessage());
+        Booking booking = bookingRepository.lockById(id).orElse(null);
+        if (booking == null) return ResponseEntity.notFound().build();
+        if (userDetails == null || !userDetails.getId().equals(booking.getCustomerId()))
+            return ResponseEntity.status(403).body(ApiResponse.error("Booking owner required"));
+        if (List.of("STARTED","IN_PROGRESS","COMPLETED").contains(booking.getStatus()))
+            return ResponseEntity.status(409).body(ApiResponse.error("Trip already started"));
+        double fee = cancellationFee(booking);
+        if (fee > 0 && (acceptedFee == null || acceptedFee != fee))
+            return ResponseEntity.status(409).body(ApiResponse.error("Cancellation fee changed. Please retry."));
+        var result = transition(id, "CANCELLED", reason == null ? "Cancelled by customer" : reason, userDetails);
+        if (result.getStatusCode().is2xxSuccessful()) {
+            booking.setCancellationCharge(fee);
+            if ("PAID".equals(booking.getPaymentStatus())) {
+                booking.setRefundDue(Math.max(0, booking.getTotalAmount() - fee));
+                if (booking.getRefundDue() > 0) booking.setPaymentStatus("REFUND_PENDING");
             }
-            webSocketNotificationService.sendBookingLifecycleEvent(id, "CANCELLED", Map.of(
-                    "bookingId", id,
-                    "status", "CANCELLED",
-                    "reason", reason != null ? reason : "Cancelled while searching"
-            ));
-            return ResponseEntity.ok(ApiResponse.success("Booking search cancelled", booking));
         }
+        return result;
+    }
 
-        return updateBookingStatus(id, "CANCELLED", reason != null ? reason : "Cancelled by customer", userDetails);
+    private double cancellationFee(Booking booking) {
+        if (booking.getDriverId() == null) return 0;
+        boolean late = "ARRIVED".equals(booking.getStatus()) ||
+                bookingAssignmentRepository.findAllByBookingIdOrderByOfferedAtDesc(booking.getId()).stream()
+                    .filter(a -> "ACCEPTED".equals(a.getStatus()) && "DRIVER".equals(a.getCandidateType())
+                            && booking.getDriverId().equals(a.getCandidateId()))
+                    .findFirst().map(a -> a.getRespondedAt() != null &&
+                            a.getRespondedAt().plusMinutes(5).isBefore(LocalDateTime.now())).orElse(false);
+        if (!late) return 0;
+        var rate = pricingService.getPricingByProductId(booking.getProductId());
+        return Math.max(0, Math.min(booking.getTotalAmount(), rate.getCancellationFee() == null ? 0 : rate.getCancellationFee()));
+    }
+
+    @GetMapping("/{id}/cancellation-quote")
+    public ResponseEntity<ApiResponse<Double>> quoteCancellation(@PathVariable Long id,
+            @AuthenticationPrincipal CustomUserDetails caller) {
+        var booking = bookingRepository.findById(id).orElse(null);
+        if (booking == null || caller == null || !caller.getId().equals(booking.getCustomerId()))
+            return ResponseEntity.notFound().build();
+        return ResponseEntity.ok(ApiResponse.success("Cancellation charge", cancellationFee(booking)));
     }
 
     /**
@@ -853,6 +886,8 @@ public class BookingController {
             }
         }
 
+        if (userDetails == null || userDetails.getUser() == null)
+            return ResponseEntity.status(401).body(ApiResponse.error("Sign in to track a booking"));
         Map<String, Object> tracking = new HashMap<>();
         tracking.put("bookingId", booking.getId());
         tracking.put("bookingNumber", booking.getBookingNumber());
@@ -861,6 +896,7 @@ public class BookingController {
         tracking.put("scheduledPickupAt", booking.getScheduledPickupAt());
         tracking.put("pickupAddressText", booking.getPickupAddressText());
         tracking.put("destinationAddressText", booking.getDestinationAddressText());
+        tracking.put("stopReached", Boolean.TRUE.equals(booking.getStopReached()));
         tracking.put("stopAddressText", booking.getStopAddressText());
         tracking.put("pickupLatitude", booking.getPickupLatitude());
         tracking.put("pickupLongitude", booking.getPickupLongitude());
@@ -872,12 +908,14 @@ public class BookingController {
         tracking.put("totalAmount", booking.getTotalAmount());
         tracking.put("paymentMethod", booking.getPaymentMethod());
         tracking.put("paymentStatus", booking.getPaymentStatus());
-        tracking.put("otp", booking.getOtp());
+        if (userDetails != null && userDetails.getId().equals(booking.getCustomerId())) tracking.put("otp", booking.getOtp());
 
         // Check if scheduled ride live tracking is active
         boolean isScheduledFuture = booking.getScheduledPickupAt() != null
                 && booking.getScheduledPickupAt().isAfter(LocalDateTime.now());
-        tracking.put("liveTrackingEnabled", !isScheduledFuture);
+        boolean shareLocation = !isScheduledFuture && booking.getDriverId() != null &&
+                List.of("ASSIGNED","ACCEPTED","DRIVER_ON_THE_WAY","ARRIVED","STARTED","IN_PROGRESS").contains(booking.getStatus());
+        tracking.put("liveTrackingEnabled", shareLocation);
         if (isScheduledFuture) {
             tracking.put("scheduledNotice", "Driver search starts at the scheduled pickup time.");
         }
@@ -886,17 +924,18 @@ public class BookingController {
             driverRepository.findById(booking.getDriverId()).ifPresent(d -> {
                 tracking.put("driverId", d.getId());
                 tracking.put("driverName", d.getFullName());
+                tracking.put("driverRating", d.getRating());
+                tracking.put("vehicleType", d.getSelectedVehicleType());
+                if (!shareLocation) return;
                 tracking.put("driverPhone", d.getPhone());
                 tracking.put("driverLatitude", d.getLatitude());
                 tracking.put("driverLongitude", d.getLongitude());
-                tracking.put("driverRating", d.getRating());
-                tracking.put("vehicleType", d.getSelectedVehicleType());
                 tracking.put("locationUpdatedAt", d.getLocationUpdatedAt());
 
                 // Driver movement & stop indicator (which stop driver is coming to)
                 String st = (booking.getStatus() != null ? booking.getStatus() : "").toUpperCase();
                 if ("STARTED".equals(st) || "IN_PROGRESS".equals(st)) {
-                    if (booking.getStopAddressText() != null && !booking.getStopAddressText().trim().isEmpty()) {
+                    if (!Boolean.TRUE.equals(booking.getStopReached()) && booking.getStopAddressText() != null && !booking.getStopAddressText().trim().isEmpty()) {
                         tracking.put("currentHeadingStop", "INTERMEDIATE_STOP");
                         tracking.put("currentStopName", booking.getStopAddressText());
                         tracking.put("driverHeadingMessage", "Driver is heading to Stop: " + booking.getStopAddressText());
@@ -1080,20 +1119,17 @@ public class BookingController {
     @Transactional
     public ResponseEntity<ApiResponse<Map<String, Object>>> rateDriver(
             @PathVariable Long id,
-            @RequestBody Map<String, Object> ratingPayload) {
-        log.info("REST request to rate driver for booking ID {}", id);
-        Booking booking = bookingRepository.findById(id).orElse(null);
-        if (booking == null) {
-            return ResponseEntity.badRequest().body(ApiResponse.error("Booking not found"));
-        }
-
-        double parsedScore = 5.0;
-        if (ratingPayload.containsKey("score") && ratingPayload.get("score") != null) {
-            parsedScore = Double.parseDouble(ratingPayload.get("score").toString());
-        } else if (ratingPayload.containsKey("rating") && ratingPayload.get("rating") != null) {
-            parsedScore = Double.parseDouble(ratingPayload.get("rating").toString());
-        }
-        final double score = parsedScore;
+            @RequestBody Map<String, Object> ratingPayload, @AuthenticationPrincipal CustomUserDetails caller) {
+        Booking booking = bookingRepository.lockById(id).orElse(null);
+        if (booking == null || caller == null || !caller.getId().equals(booking.getCustomerId()))
+            return ResponseEntity.notFound().build();
+        if (!"COMPLETED".equals(booking.getStatus()) || booking.getDriverId() == null || booking.getCustomerRating() != null)
+            return ResponseEntity.status(409).body(ApiResponse.error("Only completed, unrated trips can be reviewed"));
+        Object value = ratingPayload.getOrDefault("score", ratingPayload.get("rating"));
+        if (!(value instanceof Number number) || !(number.doubleValue() >= 1 && number.doubleValue() <= 5)
+                || number.doubleValue() != number.intValue())
+            return ResponseEntity.badRequest().body(ApiResponse.error("Choose 1 to 5 stars"));
+        final double score = number.doubleValue();
 
         String comment = ratingPayload.containsKey("comment") ? (String) ratingPayload.get("comment") : "";
         if (comment == null || comment.isEmpty()) {
@@ -1101,7 +1137,7 @@ public class BookingController {
         }
 
         if (booking.getDriverId() != null) {
-            driverRepository.findById(booking.getDriverId()).ifPresent(driver -> {
+            driverRepository.lockById(booking.getDriverId()).ifPresent(driver -> {
                 double currentRating = driver.getRating() != null ? driver.getRating() : 5.0;
                 int totalRatings = driver.getTotalJobs() != null && driver.getTotalJobs() > 0 ? driver.getTotalJobs() : 1;
                 double newRating = Math.round(((currentRating * totalRatings + score) / (totalRatings + 1)) * 10.0) / 10.0;
@@ -1110,10 +1146,9 @@ public class BookingController {
             });
         }
 
-        if (comment != null && !comment.trim().isEmpty()) {
-            booking.setNotes("Customer Rating: " + score + "★ - " + comment);
-            bookingRepository.save(booking);
-        }
+        booking.setCustomerRating((int) score);
+        booking.setCustomerReview(comment == null ? "" : comment.substring(0, Math.min(1000, comment.length())));
+        bookingRepository.save(booking);
 
         Map<String, Object> result = new HashMap<>();
         result.put("bookingId", id);

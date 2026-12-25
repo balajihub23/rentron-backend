@@ -12,8 +12,10 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Driver {
+    @lombok.Builder.Default
     @jakarta.persistence.Transient
-    private boolean workEligible;
+    @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+    private Boolean workEligible = false;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

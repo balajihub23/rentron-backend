@@ -16,6 +16,8 @@ import java.util.UUID;
 public class WebSocketNotificationService {
 
     private final SimpMessagingTemplate messagingTemplate;
+    private final com.jcbbooking.repository.BookingRepository bookings;
+    private final com.jcbbooking.repository.DriverRepository drivers;
 
     public void sendBookingLifecycleEvent(Long bookingId, String eventType, Map<String, Object> payload) {
         log.info("Publishing STOMP lifecycle event '{}' for booking ID {}", eventType, bookingId);
@@ -31,41 +33,16 @@ public class WebSocketNotificationService {
             // Destination 1: Topic dedicated to this specific booking ID
             messagingTemplate.convertAndSend("/topic/booking/" + bookingId, (Object) event);
 
-            // Destination 2: General bookings topic for live tracking observers
-            messagingTemplate.convertAndSend("/topic/bookings/events", (Object) event);
+            bookings.findById(bookingId).ifPresent(b -> {
+                if (b.getCustomerId() != null)
+                    messagingTemplate.convertAndSend("/topic/user-events/" + b.getCustomerId(), (Object) event);
+                if (b.getDriverId() != null) drivers.findById(b.getDriverId()).ifPresent(d -> {
+                    if (d.getUserId() != null)
+                        messagingTemplate.convertAndSend("/topic/user-events/" + d.getUserId(), (Object) event);
+                });
+            });
         } catch (Exception e) {
             log.error("Failed to publish STOMP booking lifecycle event {}: {}", eventType, e.getMessage());
-        }
-    }
-
-    public void sendAuthOtpEvent(String phone, String otpCode) {
-        log.info("Broadcasting WebSocket OTP event for phone: {}", phone);
-        try {
-            String cleanPhone = phone.replaceAll("[^0-9]", "");
-            if (cleanPhone.length() > 10 && cleanPhone.startsWith("91")) {
-                cleanPhone = cleanPhone.substring(2);
-            } else if (cleanPhone.length() == 11 && cleanPhone.startsWith("0")) {
-                cleanPhone = cleanPhone.substring(1);
-            }
-
-            Map<String, Object> event = new HashMap<>();
-            event.put("eventId", "OTP-" + UUID.randomUUID().toString());
-            event.put("type", "AUTH_OTP");
-            event.put("eventType", "AUTH_OTP");
-            event.put("phone", phone);
-            event.put("cleanPhone", cleanPhone);
-            event.put("otp", otpCode);
-            event.put("timestamp", LocalDateTime.now().toString());
-            event.put("message", "Your verification OTP code is " + otpCode);
-
-            // Destination 1: General auth-otp topic (for client apps awaiting login OTP)
-            messagingTemplate.convertAndSend("/topic/auth-otp", (Object) event);
-
-            // Destination 2: Dedicated topic by phone number
-            messagingTemplate.convertAndSend("/topic/auth-otp/" + cleanPhone, (Object) event);
-            messagingTemplate.convertAndSend("/topic/auth-otp/" + phone, (Object) event);
-        } catch (Exception e) {
-            log.error("Failed to broadcast WebSocket OTP event for phone {}: {}", phone, e.getMessage());
         }
     }
 
@@ -111,14 +88,7 @@ public class WebSocketNotificationService {
             );
             messagingTemplate.convertAndSend("/topic/booking-offers/" + userId, (Object) event);
 
-            if (offerPayload != null) {
-                if (offerPayload.containsKey("driverId") && offerPayload.get("driverId") != null) {
-                    messagingTemplate.convertAndSend("/topic/booking-offers/" + offerPayload.get("driverId"), (Object) event);
-                }
-                if (offerPayload.containsKey("candidateId") && offerPayload.get("candidateId") != null) {
-                    messagingTemplate.convertAndSend("/topic/booking-offers/" + offerPayload.get("candidateId"), (Object) event);
-                }
-            }
+
         } catch (Exception e) {
             log.error("Failed to send WebSocket booking offer to user {}: {}", userId, e.getMessage());
         }
@@ -176,16 +146,6 @@ public class WebSocketNotificationService {
         }
     }
 
-    public void sendOperatorInvitationToDriver(String phone, Map<String, Object> invitationPayload) {
-        log.info("Sending STOMP operator invitation to driver phone {}", phone);
-        try {
-            messagingTemplate.convertAndSend("/topic/driver-invitations/" + phone, (Object) invitationPayload);
-            messagingTemplate.convertAndSend("/topic/booking-offers/" + phone, (Object) invitationPayload);
-        } catch (Exception e) {
-            log.error("Failed to send WebSocket operator invitation to phone {}: {}", phone, e.getMessage());
-        }
-    }
-
     /**
      * Broadcasts real-time driver online/offline/location change so Customer App updates live without refresh.
      */
@@ -195,12 +155,7 @@ public class WebSocketNotificationService {
             Map<String, Object> event = new HashMap<>();
             event.put("eventId", "EVT-" + UUID.randomUUID().toString());
             event.put("eventType", isOnline ? "DRIVER_ONLINE" : "DRIVER_OFFLINE");
-            event.put("driverId", driverId);
-            event.put("userId", userId);
             event.put("isOnline", isOnline);
-            event.put("vehicleType", vehicleType);
-            event.put("latitude", lat);
-            event.put("longitude", lng);
             event.put("timestamp", LocalDateTime.now().toString());
 
             messagingTemplate.convertAndSend("/topic/drivers/status", (Object) event);
@@ -232,7 +187,7 @@ public class WebSocketNotificationService {
                     (Object) event
             );
             messagingTemplate.convertAndSend("/topic/booking-offers/" + userId, (Object) event);
-            messagingTemplate.convertAndSend("/topic/scheduled-rides", (Object) event);
+
         } catch (Exception e) {
             log.error("Failed to send WebSocket scheduled ride alert to user {}: {}", userId, e.getMessage());
         }

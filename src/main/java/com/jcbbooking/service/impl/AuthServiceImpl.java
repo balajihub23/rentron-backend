@@ -41,8 +41,7 @@ public class AuthServiceImpl implements AuthService {
 
     @Override
     @Transactional
-    public String sendOtp(SendOtpRequest request) {
-        log.info("Processing send-otp request for phone: {}", request.getPhone());
+    public OtpDispatch sendOtp(SendOtpRequest request) {
         
         OtpPurpose purpose;
         try {
@@ -58,7 +57,8 @@ public class AuthServiceImpl implements AuthService {
         }
 
         OtpVerification verification = otpService.generateOtp(request.getPhone(), purpose);
-        return verification != null ? verification.getRawCode() : null;
+        return verification == null ? new OtpDispatch(null, false)
+                : new OtpDispatch(verification.getRawCode(), verification.isSmsAccepted());
     }
 
     @Override
@@ -140,8 +140,10 @@ public class AuthServiceImpl implements AuthService {
         if (role == Role.ADMIN && !deviceType.equals("WEB")) {
             throw new AuthenticationException("Access denied: Administrator accounts are restricted to WEB client logins only");
         }
-        if (role == Role.CONTRACTOR && !deviceType.equals("WEB")) {
-            throw new AuthenticationException("Access denied: Contractor accounts are restricted to WEB client logins only");
+        if (role == Role.CONTRACTOR && !deviceType.equals("WEB") &&
+                !(deviceType.equals("MOBILE") && "PHONE_OTP".equalsIgnoreCase(request.getLoginType()) &&
+                  driverRepository.findByUserId(user.getId()).map(d -> "FLEET_OWNER".equals(d.getSelectedRole())).orElse(false))) {
+            throw new AuthenticationException("Access denied: Mobile login requires a linked fleet owner profile");
         }
         if (role == Role.DRIVER && !deviceType.equals("MOBILE")) {
             throw new AuthenticationException("Access denied: Driver accounts are restricted to MOBILE app logins only");

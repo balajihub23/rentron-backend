@@ -57,14 +57,14 @@ public class JwtTokenProvider {
                 .compact();
     }
 
-    public String getUsernameFromJwt(String token) {
+    public Claims getVerifiedClaims(String token) {
         Claims claims = Jwts.parser()
                 .verifyWith(secretKey)
                 .build()
                 .parseSignedClaims(token)
                 .getPayload();
 
-        return claims.getSubject();
+        return claims;
     }
 
     public boolean validateToken(String token) {

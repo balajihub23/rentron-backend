@@ -41,6 +41,7 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @Slf4j
 public class PartnerController {
+    private final com.jcbbooking.service.DriverEmail driverEmail;
 
     private final PartnerApprovalRepository partnerApprovalRepository;
     private final ContractorRepository contractorRepository;
@@ -269,6 +270,11 @@ public class PartnerController {
         if (partner.getPhone() == null || partner.getPhone().trim().isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Phone number is required"));
         }
+        if ("DRIVER".equalsIgnoreCase(partner.getPartnerType()) || "FLEET_OWNER".equals(partner.getSelectedRole())) {
+            String error = driverEmail.validate(partner.getEmail(), partner.getPhone());
+            if (error != null) return ResponseEntity.badRequest().body(ApiResponse.error(error));
+            partner.setEmail(partner.getEmail().trim().toLowerCase(java.util.Locale.ROOT));
+        }
         PartnerApproval existingApproval = partnerApprovalRepository.findByPhone(partner.getPhone()).orElse(null);
         Driver existingDriver = driverRepository.findByPhone(partner.getPhone()).orElse(null);
         Contractor existingContractor = contractorRepository.findByPhone(partner.getPhone()).orElse(null);
@@ -280,6 +286,28 @@ public class PartnerController {
 
             if (isPendingOrDraft) {
                 log.info("Partner with phone {} already exists under DRAFT/PENDING_VERIFICATION. Updating existing record.", partner.getPhone());
+                boolean fleet = "FLEET_OWNER".equals(partner.getSelectedRole()) && "CONTRACTOR".equals(partner.getPartnerType());
+                if (existingDriver != null && existingApproval == null) {
+                    existingApproval = new PartnerApproval();
+                    existingApproval.setPhone(existingDriver.getPhone());
+                    existingApproval.setUserId(existingDriver.getUserId());
+                    existingApproval.setPartnerType(fleet ? "CONTRACTOR" : "DRIVER");
+                }
+                if (fleet && existingDriver != null) {
+                    if (existingContractor == null) {
+                        existingContractor = Contractor.builder().phone(existingDriver.getPhone())
+                                .userId(existingDriver.getUserId()).build();
+                    }
+                    existingContractor.setFullName(partner.getFullName());
+                    existingContractor.setEmail(partner.getEmail());
+                    existingContractor.setCompanyName(partner.getCompanyName());
+                    existingContractor.setGstNumber(partner.getGstNumber());
+                    existingContractor.setStatus("PENDING_VERIFICATION");
+                    contractorRepository.save(existingContractor);
+                    existingApproval.setPartnerType("CONTRACTOR");
+                    existingApproval.setCompanyName(partner.getCompanyName());
+                    existingApproval.setGstNumber(partner.getGstNumber());
+                }
                 if (existingApproval != null) {
                     if (partner.getFullName() != null) existingApproval.setFullName(partner.getFullName());
                     if (partner.getEmail() != null) existingApproval.setEmail(partner.getEmail());
@@ -487,12 +515,9 @@ public class PartnerController {
             if (approval == null) {
                 approval = partnerApprovalRepository.findByPhone(phone).orElse(null);
             }
-            if (contractor == null && "CONTRACTOR".equalsIgnoreCase(pType)) {
-                contractor = contractorRepository.findByPhone(phone).orElse(null);
-            }
-            if (driver == null && "DRIVER".equalsIgnoreCase(pType)) {
-                driver = driverRepository.findByPhone(phone).orElse(null);
-            }
+            // IDs belong to different tables. Resolve linked records by the application's phone.
+            contractor = "CONTRACTOR".equalsIgnoreCase(pType) ? contractorRepository.findByPhone(phone).orElse(null) : null;
+            driver = driverRepository.findByPhone(phone).orElse(null);
         }
 
         if (name == null && contractor != null) name = contractor.getFullName();
@@ -584,8 +609,8 @@ public class PartnerController {
         String p = (app != null) ? app.getPhone() : (c != null ? c.getPhone() : (d != null ? d.getPhone() : null));
         if (p != null) {
             if (app == null) app = partnerApprovalRepository.findByPhone(p).orElse(null);
-            if (c == null) c = contractorRepository.findByPhone(p).orElse(null);
-            if (d == null) d = driverRepository.findByPhone(p).orElse(null);
+            c = contractorRepository.findByPhone(p).orElse(null);
+            d = driverRepository.findByPhone(p).orElse(null);
         }
 
         if (app != null) {
