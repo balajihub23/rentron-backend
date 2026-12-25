@@ -51,6 +51,11 @@ public class GlobalExceptionHandler {
                 .body(ApiResponse.error("Could not save this request. Refresh and check your details before retrying."));
     }
 
+    @ExceptionHandler(org.springframework.web.servlet.resource.NoResourceFoundException.class)
+    public ResponseEntity<Void> missingResource() {
+        return ResponseEntity.notFound().build();
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleGeneralException(Exception ex) {
         if (ex.getCause() instanceof org.apache.catalina.connector.ClientAbortException ||

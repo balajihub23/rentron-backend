@@ -12,6 +12,8 @@ import java.time.LocalDateTime;
 @NoArgsConstructor
 @AllArgsConstructor
 public class Driver {
+    @jakarta.persistence.Transient
+    private boolean workEligible;
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

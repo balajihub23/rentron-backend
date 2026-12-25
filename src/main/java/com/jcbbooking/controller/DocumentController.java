@@ -34,27 +34,7 @@ public class DocumentController {
 
     private final DocumentRepository documentRepository;
 
-    @Value("${core.fileTransfer.primaryUploadFolder}")
-    private String primaryUploadFolder;
-
-    private String resolveBaseDirectory() {
-        String baseDirStr = primaryUploadFolder;
-        try {
-            File baseDir = new File(baseDirStr);
-            if (!baseDir.exists()) {
-                baseDir.mkdirs();
-            }
-            if (!baseDir.canWrite()) {
-                baseDirStr = System.getProperty("user.dir") + File.separator + "uploads" + File.separator + "images";
-                new File(baseDirStr).mkdirs();
-            }
-        } catch (Exception ex) {
-            log.warn("Lacking permissions for configured path: {}. Falling back to workspace folders.", baseDirStr);
-            baseDirStr = System.getProperty("user.dir") + File.separator + "uploads" + File.separator + "images";
-            new File(baseDirStr).mkdirs();
-        }
-        return baseDirStr;
-    }
+    private final com.jcbbooking.config.UploadFolder uploads;
 
     @PostMapping("/upload")
     @Transactional
@@ -67,12 +47,14 @@ public class DocumentController {
         log.info("REST request to upload document immediately: type={}, entityType={}, entityId={}", 
                 documentType, entityType, entityId);
 
+        if (!entityType.matches("[a-zA-Z0-9_]{1,50}") || entityId < 0)
+            return ResponseEntity.badRequest().body(ApiResponse.error("Invalid document owner"));
         if (file.isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("File is empty"));
         }
 
         try {
-            String baseDirStr = resolveBaseDirectory();
+            String baseDirStr = uploads.root().toString();
 
             // Create target folder path: base + /driver/0/ or base + /contractor/0/
             String targetFolderStr = baseDirStr + File.separator + entityType.toLowerCase() + File.separator + entityId;
@@ -83,7 +65,7 @@ public class DocumentController {
 
             // Target file name & destination path
             String originalFileName = file.getOriginalFilename();
-            String cleanFileName = System.currentTimeMillis() + "_" + (originalFileName != null ? originalFileName.replaceAll("[^a-zA-Z0-9\\.\\-_]", "_") : "file");
+            String cleanFileName = java.util.UUID.randomUUID() + "_" + (originalFileName != null ? originalFileName.replaceAll("[^a-zA-Z0-9\\.\\-_]", "_") : "file");
             Path destinationPath = Paths.get(targetFolderStr, cleanFileName);
 
             // Copy file to disk
@@ -119,7 +101,9 @@ public class DocumentController {
         log.info("REST request to associate documents {} with entity {} (ID: {})", 
                 documentIds, entityType, entityId);
 
-        String baseDirStr = resolveBaseDirectory();
+        if (!entityType.matches("[a-zA-Z0-9_]{1,50}") || entityId < 0)
+            return ResponseEntity.badRequest().body(ApiResponse.error("Invalid document owner"));
+        String baseDirStr = uploads.root().toString();
 
         // Target permanent folder
         String targetFolderStr = baseDirStr + File.separator + entityType.toLowerCase() + File.separator + entityId;

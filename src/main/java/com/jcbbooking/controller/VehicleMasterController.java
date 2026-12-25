@@ -27,13 +27,13 @@ public class VehicleMasterController {
             List<Map<String, Object>> subModels = new ArrayList<>();
 
             try {
-                models = jdbcTemplate.queryForList("SELECT * FROM vehicle_models ORDER BY display_order ASC, id ASC");
+                models = jdbcTemplate.queryForList("SELECT * FROM vehicle_models WHERE archived_at IS NULL ORDER BY display_order ASC, id ASC");
             } catch (Exception e) {
                 log.warn("Could not query vehicle_models: {}", e.getMessage());
             }
 
             try {
-                subModels = jdbcTemplate.queryForList("SELECT * FROM vehicle_sub_models ORDER BY display_order ASC, id ASC");
+                subModels = jdbcTemplate.queryForList("SELECT * FROM vehicle_sub_models WHERE vehicle_model_id IN (SELECT id FROM vehicle_models WHERE archived_at IS NULL) ORDER BY display_order ASC, id ASC");
             } catch (Exception e) {
                 log.warn("Could not query vehicle_sub_models: {}", e.getMessage());
             }
@@ -122,8 +122,12 @@ public class VehicleMasterController {
             String description = body.get("description") != null ? String.valueOf(body.get("description")) : null;
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
@@ -157,14 +161,18 @@ public class VehicleMasterController {
             String description = body.get("description") != null ? String.valueOf(body.get("description")) : null;
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
 
             jdbcTemplate.update(
-                "UPDATE vehicle_types SET name = ?, code = ?, description = ?, icon_url = ?, display_order = ?, active = ?, updated_at = NOW() WHERE id = ?",
+                "UPDATE vehicle_types SET name = ?, code = ?, description = ?, icon_url = COALESCE(?, icon_url), display_order = ?, active = ?, updated_at = NOW() WHERE id = ?",
                 name, code, description, iconUrl, displayOrder, active, id
             );
 
@@ -201,19 +209,36 @@ public class VehicleMasterController {
         }
     }
 
+    private static Integer parseOrder(Object value) {
+        if (value == null) return 0;
+        try {
+            int order = Integer.parseInt(value.toString());
+            return order < 0 ? null : order;
+        } catch (NumberFormatException invalid) {
+            return null;
+        }
+    }
+
+    private ResponseEntity<Map<String, Object>> deletionConflict() {
+        return ResponseEntity.status(409).body(Map.of("success", false, "message",
+            "Record unavailable or still linked. Remove dependent models or deactivate records used by drivers and vehicles."));
+    }
+
     @DeleteMapping("/types/{id}")
     public ResponseEntity<Map<String, Object>> deleteVehicleType(@PathVariable Long id) {
         Map<String, Object> response = new HashMap<>();
         try {
-            jdbcTemplate.update("UPDATE vehicle_types SET active = false, updated_at = NOW() WHERE id = ?", id);
+            int removed = jdbcTemplate.update(
+                "DELETE FROM vehicle_types WHERE id = ? " +
+                "AND NOT EXISTS (SELECT 1 FROM drivers WHERE vehicle_type_id = ?) " +
+                "AND NOT EXISTS (SELECT 1 FROM vehicles WHERE vehicle_type_id = ?) " +
+                "AND NOT EXISTS (SELECT 1 FROM vehicle_models WHERE vehicle_type_id = ?)", id, id, id, id);
+            if (removed == 0) return deletionConflict();
             response.put("success", true);
-            response.put("message", "Vehicle type deactivated successfully");
+            response.put("message", "Deleted successfully");
             return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("Failed to deactivate vehicle type {}: {}", id, e.getMessage(), e);
-            response.put("success", false);
-            response.put("message", e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+        } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+            return deletionConflict();
         }
     }
 
@@ -227,7 +252,7 @@ public class VehicleMasterController {
             @RequestParam(name = "active", required = false) Boolean active) {
         Map<String, Object> response = new HashMap<>();
         try {
-            String sql = "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE 1=1";
+            String sql = "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL";
             List<Object> params = new ArrayList<>();
             if (typeId != null) {
                 sql += " AND vm.vehicle_type_id = ?";
@@ -256,7 +281,7 @@ public class VehicleMasterController {
 
         response.put("success", true);
         response.put("message", "Vehicle models retrieved successfully");
-        response.put("data", getFallbackModels());
+        response.put("data", List.of());
         return ResponseEntity.ok(response);
     }
 
@@ -266,7 +291,7 @@ public class VehicleMasterController {
             @RequestParam(name = "active", required = false) Boolean active) {
         Map<String, Object> response = new HashMap<>();
         try {
-            String sql = "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.vehicle_type_id = ?";
+            String sql = "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL AND vm.vehicle_type_id = ?";
             List<Object> params = new ArrayList<>();
             params.add(typeId);
             if (active != null) {
@@ -297,7 +322,7 @@ public class VehicleMasterController {
         Map<String, Object> response = new HashMap<>();
         try {
             List<Map<String, Object>> list = jdbcTemplate.queryForList(
-                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.id = ?",
+                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL AND vm.id = ?",
                 id
             );
             if (!list.isEmpty()) {
@@ -329,8 +354,12 @@ public class VehicleMasterController {
             Long vehicleTypeId = rawTypeId != null ? Long.parseLong(String.valueOf(rawTypeId)) : null;
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
@@ -342,7 +371,7 @@ public class VehicleMasterController {
 
             Long newId = jdbcTemplate.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
             Map<String, Object> created = jdbcTemplate.queryForMap(
-                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.id = ?",
+                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL AND vm.id = ?",
                 newId
             );
 
@@ -371,19 +400,23 @@ public class VehicleMasterController {
             Long vehicleTypeId = rawTypeId != null ? Long.parseLong(String.valueOf(rawTypeId)) : null;
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
 
             jdbcTemplate.update(
-                "UPDATE vehicle_models SET name = ?, code = ?, description = ?, vehicle_type_id = ?, icon_url = ?, display_order = ?, active = ?, booking_product_id = ?, seat_count = ?, updated_at = NOW() WHERE id = ?",
+                "UPDATE vehicle_models SET name = ?, code = ?, description = ?, vehicle_type_id = ?, icon_url = COALESCE(?, icon_url), display_order = ?, active = ?, booking_product_id = ?, seat_count = ?, updated_at = NOW() WHERE id = ? AND archived_at IS NULL",
                 name, code, description, vehicleTypeId, iconUrl, displayOrder, active, body.get("productId"), body.get("seatCount"), id
             );
 
             Map<String, Object> updatedModel = jdbcTemplate.queryForMap(
-                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.id = ?",
+                "SELECT vm.*, vt.name AS vehicle_type_name FROM vehicle_models vm LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL AND vm.id = ?",
                 id
             );
 
@@ -409,7 +442,7 @@ public class VehicleMasterController {
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : false);
 
-            jdbcTemplate.update("UPDATE vehicle_models SET active = ?, updated_at = NOW() WHERE id = ?", active, id);
+            jdbcTemplate.update("UPDATE vehicle_models SET active = ?, updated_at = NOW() WHERE id = ? AND archived_at IS NULL", active, id);
             response.put("success", true);
             response.put("message", "Vehicle model status updated successfully");
             return ResponseEntity.ok(response);
@@ -423,18 +456,18 @@ public class VehicleMasterController {
 
     @DeleteMapping("/models/{id}")
     public ResponseEntity<Map<String, Object>> deleteModel(@PathVariable Long id) {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            jdbcTemplate.update("UPDATE vehicle_models SET active = false, updated_at = NOW() WHERE id = ?", id);
-            response.put("success", true);
-            response.put("message", "Vehicle model deactivated successfully");
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("Failed to delete/deactivate vehicle model id {}: {}", id, e.getMessage(), e);
-            response.put("success", false);
-            response.put("message", "Failed to deactivate vehicle model: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
-        }
+        // Remove unused rows, but retain foreign keys and the model hierarchy for historical registrations.
+        int removed = jdbcTemplate.update(
+            "DELETE FROM vehicle_models WHERE id = ? AND archived_at IS NULL " +
+            "AND NOT EXISTS (SELECT 1 FROM drivers WHERE vehicle_model_id = ?) " +
+            "AND NOT EXISTS (SELECT 1 FROM vehicles WHERE vehicle_model_id = ?) " +
+            "AND NOT EXISTS (SELECT 1 FROM vehicle_sub_models WHERE vehicle_model_id = ?)", id, id, id, id);
+        if (removed == 1) return ResponseEntity.ok(Map.of("success", true, "message", "Vehicle model deleted."));
+        int archived = jdbcTemplate.update(
+            "UPDATE vehicle_models SET active = false, archived_at = NOW(), updated_at = NOW() " +
+            "WHERE id = ? AND archived_at IS NULL", id);
+        if (archived == 0) return ResponseEntity.status(404).body(Map.of("success", false, "message", "Model no longer exists."));
+        return ResponseEntity.ok(Map.of("success", true, "message", "Linked model archived. Existing registrations are preserved."));
     }
 
     // ==========================================
@@ -449,10 +482,10 @@ public class VehicleMasterController {
             String sql = "SELECT vsm.*, vm.name AS vehicle_model_name, vt.name AS vehicle_type_name, vt.id AS vehicle_type_id " +
                     "FROM vehicle_sub_models vsm " +
                     "LEFT JOIN vehicle_models vm ON vsm.vehicle_model_id = vm.id " +
-                    "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id";
+                    "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id WHERE vm.archived_at IS NULL";
             List<Object> params = new ArrayList<>();
             if (active != null) {
-                sql += " WHERE vsm.active = ?";
+                sql += " AND vsm.active = ?";
                 params.add(active);
             }
             sql += " ORDER BY vsm.display_order ASC, vsm.id ASC";
@@ -474,7 +507,7 @@ public class VehicleMasterController {
 
         response.put("success", true);
         response.put("message", "Vehicle sub-models retrieved successfully");
-        response.put("data", getFallbackSubModels());
+        response.put("data", List.of());
         return ResponseEntity.ok(response);
     }
 
@@ -488,7 +521,7 @@ public class VehicleMasterController {
                     "FROM vehicle_sub_models vsm " +
                     "LEFT JOIN vehicle_models vm ON vsm.vehicle_model_id = vm.id " +
                     "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id " +
-                    "WHERE vsm.vehicle_model_id = ?";
+                    "WHERE vm.archived_at IS NULL AND vsm.vehicle_model_id = ?";
             List<Object> params = new ArrayList<>();
             params.add(modelId);
             if (active != null) {
@@ -523,7 +556,7 @@ public class VehicleMasterController {
                 "FROM vehicle_sub_models vsm " +
                 "LEFT JOIN vehicle_models vm ON vsm.vehicle_model_id = vm.id " +
                 "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id " +
-                "WHERE vsm.id = ?",
+                "WHERE vm.archived_at IS NULL AND vsm.id = ?",
                 id
             );
             if (!list.isEmpty()) {
@@ -563,8 +596,12 @@ public class VehicleMasterController {
                     (body.get("fuel_type") != null ? String.valueOf(body.get("fuel_type")) : null);
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
@@ -581,7 +618,7 @@ public class VehicleMasterController {
                 "FROM vehicle_sub_models vsm " +
                 "LEFT JOIN vehicle_models vm ON vsm.vehicle_model_id = vm.id " +
                 "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id " +
-                "WHERE vsm.id = ?",
+                "WHERE vm.archived_at IS NULL AND vsm.id = ?",
                 newId
             );
 
@@ -616,14 +653,18 @@ public class VehicleMasterController {
                     (body.get("fuel_type") != null ? String.valueOf(body.get("fuel_type")) : null);
             String iconUrl = body.get("iconUrl") != null ? String.valueOf(body.get("iconUrl")) :
                     (body.get("icon_url") != null ? String.valueOf(body.get("icon_url")) : null);
+            if (iconUrl != null && (iconUrl.startsWith("data:") || iconUrl.startsWith("blob:")))
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Upload the icon file first"));
             Object rawOrder = body.getOrDefault("displayOrder", body.get("display_order"));
-            Integer displayOrder = rawOrder != null ? Integer.parseInt(String.valueOf(rawOrder)) : 0;
+            Integer displayOrder = parseOrder(rawOrder);
+            if (displayOrder == null) return ResponseEntity.badRequest().body(Map.of(
+                "success", false, "message", "Display order must be a whole number of zero or greater."));
             Object rawActive = body.getOrDefault("active", body.get("is_active"));
             Boolean active = (rawActive instanceof Boolean) ? (Boolean) rawActive :
                     (rawActive != null ? Boolean.parseBoolean(String.valueOf(rawActive)) : true);
 
             jdbcTemplate.update(
-                "UPDATE vehicle_sub_models SET name = ?, code = ?, description = ?, vehicle_model_id = ?, manufacturer = ?, machine_class = ?, horse_power = ?, capacity = ?, fuel_type = ?, icon_url = ?, display_order = ?, active = ?, updated_at = NOW() " +
+                "UPDATE vehicle_sub_models SET name = ?, code = ?, description = ?, vehicle_model_id = ?, manufacturer = ?, machine_class = ?, horse_power = ?, capacity = ?, fuel_type = ?, icon_url = COALESCE(?, icon_url), display_order = ?, active = ?, updated_at = NOW() " +
                 "WHERE id = ?",
                 name, code, description, vehicleModelId, manufacturer, machineClass, horsePower, capacity, fuelType, iconUrl, displayOrder, active, id
             );
@@ -633,7 +674,7 @@ public class VehicleMasterController {
                 "FROM vehicle_sub_models vsm " +
                 "LEFT JOIN vehicle_models vm ON vsm.vehicle_model_id = vm.id " +
                 "LEFT JOIN vehicle_types vt ON vm.vehicle_type_id = vt.id " +
-                "WHERE vsm.id = ?",
+                "WHERE vm.archived_at IS NULL AND vsm.id = ?",
                 id
             );
 
@@ -673,15 +714,16 @@ public class VehicleMasterController {
     public ResponseEntity<Map<String, Object>> deleteSubModel(@PathVariable Long id) {
         Map<String, Object> response = new HashMap<>();
         try {
-            jdbcTemplate.update("UPDATE vehicle_sub_models SET active = false, updated_at = NOW() WHERE id = ?", id);
+            int removed = jdbcTemplate.update(
+                "DELETE FROM vehicle_sub_models WHERE id = ? " +
+                "AND NOT EXISTS (SELECT 1 FROM drivers WHERE vehicle_sub_model_id = ?) " +
+                "AND NOT EXISTS (SELECT 1 FROM vehicles WHERE vehicle_sub_model_id = ?)", id, id, id);
+            if (removed == 0) return deletionConflict();
             response.put("success", true);
-            response.put("message", "Vehicle sub-model deactivated successfully");
+            response.put("message", "Deleted successfully");
             return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("Failed to deactivate vehicle sub-model {}: {}", id, e.getMessage(), e);
-            response.put("success", false);
-            response.put("message", e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+        } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+            return deletionConflict();
         }
     }
 
@@ -697,7 +739,7 @@ public class VehicleMasterController {
             map.put("iconUrl", icon);
             map.put("icon_url", icon);
         }
-        Object order = map.getOrDefault("display_order", map.get("displayOrder"));
+        Object order = java.util.Objects.requireNonNullElse(parseOrder(map.getOrDefault("display_order", map.get("displayOrder"))), 0);
         if (order != null) {
             map.put("displayOrder", order);
             map.put("display_order", order);
@@ -731,7 +773,7 @@ public class VehicleMasterController {
             map.put("iconUrl", icon);
             map.put("icon_url", icon);
         }
-        Object order = map.getOrDefault("display_order", map.get("displayOrder"));
+        Object order = java.util.Objects.requireNonNullElse(parseOrder(map.getOrDefault("display_order", map.get("displayOrder"))), 0);
         if (order != null) {
             map.put("displayOrder", order);
             map.put("display_order", order);
@@ -788,7 +830,7 @@ public class VehicleMasterController {
             map.put("iconUrl", icon);
             map.put("icon_url", icon);
         }
-        Object order = map.getOrDefault("display_order", map.get("displayOrder"));
+        Object order = java.util.Objects.requireNonNullElse(parseOrder(map.getOrDefault("display_order", map.get("displayOrder"))), 0);
         if (order != null) {
             map.put("displayOrder", order);
             map.put("display_order", order);
@@ -817,21 +859,8 @@ public class VehicleMasterController {
             response.put("message", "Registration number is required");
             return ResponseEntity.badRequest().body(response);
         }
-        String cleanReg = reg.replaceAll("[^A-Za-z0-9]", "").toUpperCase();
-        Map<String, Object> vahanData = new HashMap<>();
-        vahanData.put("regNumber", cleanReg);
-        vahanData.put("mfgYear", "2023");
-        vahanData.put("machineClass", cleanReg.startsWith("TN") ? "Commercial Vehicle" : "Earth Moving");
-        vahanData.put("chassisVin", "MA1PB45JC9L" + String.format("%06d", Math.abs(cleanReg.hashCode() % 1000000)));
-        vahanData.put("engineSerial", "4H" + String.format("%08d", Math.abs(cleanReg.hashCode() % 100000000)));
-        vahanData.put("powertrain", "DIESEL");
-        vahanData.put("isVahanSynced", true);
-        vahanData.put("fetchMode", "AUTO_VAHAN");
-        vahanData.put("vehicleDescription", "VAHAN Verified Vehicle Specs for " + cleanReg);
-
-        response.put("success", true);
-        response.put("message", "VAHAN data retrieved successfully");
-        response.put("data", vahanData);
+        response.put("success", false);
+        response.put("message", "VAHAN lookup is unavailable. Enter the details from your RC.");
         return ResponseEntity.ok(response);
     }
 

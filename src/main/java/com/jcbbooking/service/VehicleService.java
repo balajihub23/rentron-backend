@@ -29,7 +29,51 @@ public class VehicleService {
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     public List<Vehicle> getAllVehicles() {
-        return vehicleRepository.findAllByOrderByCreatedAtDesc();
+        List<Vehicle> rows = vehicleRepository.findAllByOrderByCreatedAtDesc();
+        var owners = new java.util.HashMap<Long, Driver>();
+        driverRepository.findAllById(rows.stream().map(Vehicle::getDriverId)
+            .filter(java.util.Objects::nonNull).distinct().toList()).forEach(d -> owners.put(d.getId(), d));
+        for (Vehicle row : rows) {
+            Driver owner = owners.get(row.getDriverId());
+            if (owner != null) setOwner(row, owner);
+            else if (row.getUserId() != null) driverRepository.findByUserId(row.getUserId()).ifPresent(d -> setOwner(row, d));
+            if (incompleteReview(row)) row.setStatus("DRAFT");
+        }
+        return rows;
+    }
+
+    private void setOwner(Vehicle vehicle, Driver owner) {
+        vehicle.setDriverId(owner.getId());
+        vehicle.setUserId(owner.getUserId());
+        vehicle.setDriverName(owner.getFullName());
+        vehicle.setDriverPhone(owner.getPhone());
+    }
+
+    private boolean locked(Vehicle vehicle) {
+        return "APPROVED".equalsIgnoreCase(vehicle.getStatus()) || "ACTIVE".equalsIgnoreCase(vehicle.getStatus())
+                || Boolean.TRUE.equals(vehicle.getIsActive());
+    }
+
+    private boolean incompleteReview(Vehicle v) {
+        return ("UNDER_REVIEW".equalsIgnoreCase(v.getStatus()) || "Under Review".equalsIgnoreCase(v.getStatus())
+            || "PENDING_VERIFICATION".equalsIgnoreCase(v.getStatus()))
+            && java.util.stream.Stream.of(v.getRegNumber(), v.getMachineClass(), v.getChassisVin(),
+                v.getRcFrontUrl(), v.getRcBackUrl(), v.getInsuranceUrl(), v.getFrontPhotoUrl())
+                .anyMatch(value -> value == null || value.isBlank());
+    }
+
+    private void prepareSubmission(Vehicle vehicle) {
+        Driver owner = vehicle.getDriverId() == null ? null : driverRepository.findById(vehicle.getDriverId()).orElse(null);
+        if (owner == null && vehicle.getUserId() != null) owner = driverRepository.findByUserId(vehicle.getUserId()).orElse(null);
+        if (owner != null) setOwner(vehicle, owner);
+        else {
+            vehicle.setDriverName(null);
+            vehicle.setDriverPhone(null);
+        }
+        vehicle.setIsActive(false);
+        vehicle.setStatus("UNDER_REVIEW");
+        if (incompleteReview(vehicle)) vehicle.setStatus("DRAFT");
+        vehicle.setSubmittedOn("DRAFT".equals(vehicle.getStatus()) ? null : LocalDateTime.now().toString());
     }
 
     public List<Vehicle> getVehiclesByUserId(Long userId) {
@@ -37,7 +81,7 @@ public class VehicleService {
         if (list != null && list.size() > 1) {
             boolean hasConfigured = list.stream().anyMatch(v -> v.getRegNumber() != null && !v.getRegNumber().trim().isEmpty());
             if (hasConfigured) {
-                List<Vehicle> placeholders = list.stream()
+                List<Vehicle> placeholders = list.stream().filter(v -> !locked(v))
                         .filter(v -> (v.getRegNumber() == null || v.getRegNumber().trim().isEmpty()) && (v.getChassisVin() == null || v.getChassisVin().trim().isEmpty()))
                         .toList();
                 for (Vehicle p : placeholders) {
@@ -74,7 +118,7 @@ public class VehicleService {
         if (list != null && list.size() > 1) {
             boolean hasConfigured = list.stream().anyMatch(v -> v.getRegNumber() != null && !v.getRegNumber().trim().isEmpty());
             if (hasConfigured) {
-                List<Vehicle> placeholders = list.stream()
+                List<Vehicle> placeholders = list.stream().filter(v -> !locked(v))
                         .filter(v -> (v.getRegNumber() == null || v.getRegNumber().trim().isEmpty()) && (v.getChassisVin() == null || v.getChassisVin().trim().isEmpty()))
                         .toList();
                 for (Vehicle p : placeholders) {
@@ -110,8 +154,54 @@ public class VehicleService {
         return vehicleRepository.findById(id);
     }
 
+    public static class RegistrationException extends RuntimeException {
+        public final int status;
+        RegistrationException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    private static String normalizeRegistration(String value) {
+        return value == null ? "" : value.toUpperCase(java.util.Locale.ROOT).replaceAll("[\\s-]", "");
+    }
+
+    private String validateRegistration(Vehicle vehicle, String input, Long editingId) {
+        String number = normalizeRegistration(input);
+        if (!number.matches("(?:[A-Z]{2}[0-9]{1,2}[A-Z]{0,3}[0-9]{4}|[0-9]{2}BH[0-9]{4}[A-Z]{1,2})")) {
+            throw new RegistrationException(400, "Enter a valid registration number, such as TN 22 AB 1234 or 24 BH 1234 AA.");
+        }
+        Long driver = vehicle.getDriverId();
+        Long user = vehicle.getUserId();
+        if (driver == null && user != null) driver = driverRepository.findByUserId(user).map(Driver::getId).orElse(null);
+        // Serialize submissions even when this owner has no vehicles yet.
+        if (driver != null) {
+            jdbcTemplate.queryForList("SELECT id FROM drivers WHERE id=? FOR UPDATE", driver);
+        } else if (user != null) {
+            jdbcTemplate.queryForList("SELECT id FROM users WHERE id=? FOR UPDATE", user);
+        } else {
+            return number;
+        }
+        var rows = jdbcTemplate.queryForList("""
+            SELECT id, reg_number FROM vehicles
+            WHERE driver_id=? OR (driver_id IS NULL AND user_id=?) FOR UPDATE
+            """, driver, user);
+        for (var row : rows) {
+            long id = ((Number) row.get("id")).longValue();
+            if (editingId != null && editingId == id) continue;
+            if (number.equals(normalizeRegistration((String) row.get("reg_number")))) {
+                throw new RegistrationException(409, "This registration number is already on your account. Edit the existing vehicle instead.");
+            }
+        }
+        return number;
+    }
+
     @Transactional
     public Vehicle createVehicle(Vehicle vehicle) {
+        if (vehicle.getId() != null && vehicle.getId() != 0L) {
+            throw new RegistrationException(400, "New vehicle submissions cannot include an existing vehicle ID.");
+        }
+        vehicle.setId(null);
         if (vehicle.getSubmittedOn() == null || vehicle.getSubmittedOn().isEmpty()) {
             vehicle.setSubmittedOn(LocalDateTime.now().toString());
         }
@@ -119,22 +209,13 @@ public class VehicleService {
             vehicle.setStatus("UNDER_REVIEW");
         }
 
-        // Deduplication check: return existing if regNumber and userId match an existing record
-        if (vehicle.getRegNumber() != null && !vehicle.getRegNumber().trim().isEmpty() && vehicle.getUserId() != null) {
-            List<Vehicle> existing = vehicleRepository.findByUserIdOrderByCreatedAtDesc(vehicle.getUserId());
-            for (Vehicle v : existing) {
-                if (v.getRegNumber() != null && vehicle.getRegNumber().trim().equalsIgnoreCase(v.getRegNumber().trim())) {
-                    log.warn("Duplicate vehicle creation attempt detected for RegNumber: {} and UserId: {}. Returning existing record ID: {}", vehicle.getRegNumber(), vehicle.getUserId(), v.getId());
-                    return v;
-                }
-            }
-        }
+        vehicle.setRegNumber(validateRegistration(vehicle, vehicle.getRegNumber(), null));
 
         // If driver already has a blank/placeholder vehicle (created during registration with empty regNumber),
         // update that existing vehicle instead of creating an orphaned duplicate!
         if (vehicle.getDriverId() != null || vehicle.getUserId() != null) {
             List<Vehicle> existingList = vehicleRepository.findByUserIdOrDriverId(vehicle.getUserId(), vehicle.getDriverId());
-            Vehicle placeholder = existingList.stream()
+            Vehicle placeholder = existingList.stream().filter(v -> !locked(v))
                     .filter(v -> v.getRegNumber() == null || v.getRegNumber().trim().isEmpty())
                     .findFirst()
                     .orElse(null);
@@ -147,18 +228,23 @@ public class VehicleService {
 
         autoResolveVehicleMasterIds(vehicle);
         log.info("Creating new vehicle: {} (Reg: {}) for UserId: {}", vehicle.getVehicleName(), vehicle.getRegNumber(), vehicle.getUserId());
+        prepareSubmission(vehicle);
         return vehicleRepository.save(vehicle);
     }
 
     @Transactional
     public Vehicle updateVehicle(Long id, Vehicle updatedDetails) {
-        Vehicle existing = vehicleRepository.findById(id)
+        Vehicle existing = vehicleRepository.findForUpdate(id)
                 .orElseThrow(() -> new RuntimeException("Vehicle not found with ID: " + id));
+
+        if (locked(existing)) {
+            throw new RegistrationException(409, "Approved vehicle details are locked. Contact support for corrections.");
+        }
 
         if (updatedDetails.getVehicleTypeId() != null) existing.setVehicleTypeId(updatedDetails.getVehicleTypeId());
         if (updatedDetails.getVehicleModelId() != null) existing.setVehicleModelId(updatedDetails.getVehicleModelId());
-        if (updatedDetails.getVehicleSubModelId() != null) existing.setVehicleSubModelId(updatedDetails.getVehicleSubModelId());
-        if (updatedDetails.getRegNumber() != null) existing.setRegNumber(updatedDetails.getRegNumber());
+        if (updatedDetails.getVehicleModelId() != null || updatedDetails.getVehicleSubModelId() != null) existing.setVehicleSubModelId(updatedDetails.getVehicleSubModelId());
+        if (updatedDetails.getRegNumber() != null) existing.setRegNumber(validateRegistration(existing, updatedDetails.getRegNumber(), id));
         if (updatedDetails.getVehicleName() != null) existing.setVehicleName(updatedDetails.getVehicleName());
         if (updatedDetails.getCategory() != null) existing.setCategory(updatedDetails.getCategory());
         if (updatedDetails.getMachineryModel() != null) existing.setMachineryModel(updatedDetails.getMachineryModel());
@@ -172,6 +258,8 @@ public class VehicleService {
         if (updatedDetails.getVehicleDescription() != null) existing.setVehicleDescription(updatedDetails.getVehicleDescription());
         if (updatedDetails.getRcFrontUrl() != null) existing.setRcFrontUrl(updatedDetails.getRcFrontUrl());
         if (updatedDetails.getRcBackUrl() != null) existing.setRcBackUrl(updatedDetails.getRcBackUrl());
+        if (updatedDetails.getInsurancePolicyNumber() != null) existing.setInsurancePolicyNumber(updatedDetails.getInsurancePolicyNumber());
+        if (updatedDetails.getInsuranceProvider() != null) existing.setInsuranceProvider(updatedDetails.getInsuranceProvider());
         if (updatedDetails.getInsuranceUrl() != null) existing.setInsuranceUrl(updatedDetails.getInsuranceUrl());
         if (updatedDetails.getFrontPhotoUrl() != null) existing.setFrontPhotoUrl(updatedDetails.getFrontPhotoUrl());
         if (updatedDetails.getSidePhotoUrl() != null) existing.setSidePhotoUrl(updatedDetails.getSidePhotoUrl());
@@ -186,14 +274,16 @@ public class VehicleService {
         }
 
         autoResolveVehicleMasterIds(existing);
+        prepareSubmission(existing);
         return vehicleRepository.save(existing);
     }
 
     @Transactional
     public Vehicle approveVehicle(Long id) {
-        Vehicle vehicle = vehicleRepository.findById(id)
+        Vehicle vehicle = vehicleRepository.findForUpdate(id)
                 .orElseThrow(() -> new RuntimeException("Vehicle not found with ID: " + id));
 
+        if ("DRAFT".equalsIgnoreCase(vehicle.getStatus()) || incompleteReview(vehicle)) throw new IllegalArgumentException("Complete vehicle details and documents first");
         vehicle.setStatus("APPROVED");
         vehicle.setIsActive(true);
         vehicle.setRejectionReason(null);
@@ -206,7 +296,7 @@ public class VehicleService {
 
     @Transactional
     public Vehicle rejectVehicle(Long id, String reason) {
-        Vehicle vehicle = vehicleRepository.findById(id)
+        Vehicle vehicle = vehicleRepository.findForUpdate(id)
                 .orElseThrow(() -> new RuntimeException("Vehicle not found with ID: " + id));
 
         vehicle.setStatus("REJECTED");
@@ -262,6 +352,9 @@ public class VehicleService {
             throw new RuntimeException("Vehicle not found with ID: " + id);
         }
 
+        if (!"APPROVED".equalsIgnoreCase(target.getStatus()) && !"ACTIVE".equalsIgnoreCase(target.getStatus())) {
+            throw new IllegalArgumentException("Only an approved vehicle can be activated");
+        }
         Long driverId = target.getDriverId();
         Long effectiveUserId = (userId != null) ? userId : target.getUserId();
 
@@ -337,9 +430,8 @@ public class VehicleService {
                 .chassisVin("")
                 .engineSerial("")
                 .vehicleDescription("")
-                .status("UNDER_REVIEW")
-                .isActive(true)
-                .submittedOn(LocalDateTime.now().toString())
+                .status("DRAFT")
+                .isActive(false)
                 .fetchMode("MANUAL")
                 .isVahanSynced(false)
                 .build();
@@ -350,6 +442,7 @@ public class VehicleService {
             defaultVehicle.setVehicleModelId(owner.getVehicleModelId());
             defaultVehicle.setVehicleSubModelId(owner.getVehicleSubModelId());
         } else autoResolveVehicleMasterIds(defaultVehicle);
+        if (owner != null) setOwner(defaultVehicle, owner);
         Vehicle saved = vehicleRepository.save(defaultVehicle);
         log.info("Created blank vehicle record ID {} ({}) for UserId: {} / DriverId: {}", saved.getId(), model, userId, driverId);
         return saved;
@@ -377,7 +470,7 @@ public class VehicleService {
                 if (modelName != null) {
                     String mName = modelName.toLowerCase();
                     List<Map<String, Object>> models = jdbcTemplate.queryForList(
-                        "SELECT id, vehicle_type_id FROM vehicle_models WHERE LOWER(name) = ? LIMIT 1", mName);
+                        "SELECT id, vehicle_type_id FROM vehicle_models WHERE archived_at IS NULL AND LOWER(name) = ? LIMIT 1", mName);
                     if (!models.isEmpty()) {
                         Object mId = models.get(0).get("id");
                         if (mId instanceof Number) v.setVehicleModelId(((Number) mId).longValue());
@@ -397,7 +490,7 @@ public class VehicleService {
                 if (subName != null) {
                     String sName = subName.toLowerCase();
                     List<Map<String, Object>> subModels = jdbcTemplate.queryForList(
-                        "SELECT id, vehicle_model_id FROM vehicle_sub_models WHERE LOWER(name) = ? LIMIT 1", sName);
+                        "SELECT id, vehicle_model_id FROM vehicle_sub_models WHERE vehicle_model_id IN (SELECT id FROM vehicle_models WHERE archived_at IS NULL) AND LOWER(name) = ? LIMIT 1", sName);
                     if (!subModels.isEmpty()) {
                         Object smId = subModels.get(0).get("id");
                         if (smId instanceof Number) v.setVehicleSubModelId(((Number) smId).longValue());

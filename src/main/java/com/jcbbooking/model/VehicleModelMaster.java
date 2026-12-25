@@ -12,4 +12,6 @@ public class VehicleModelMaster {
     private Long bookingProductId;
     @Column(name = "seat_count")
     private Integer seatCount;
+    @Column(name = "archived_at")
+    private java.time.LocalDateTime archivedAt;
 }

@@ -1,0 +1,72 @@
+Car|Mini / Hatchback|4|PROD_MINI|100|car
+Car|Sedan|4|PROD_SEDAN|100|car
+Car|Compact SUV|5|PROD_SUV|90|suv
+Car|SUV|5-7|PROD_SUV|100|suv
+Car|MUV / MPV|6-8|PROD_SUV|110|van
+Car|Luxury Sedan|4|PROD_SEDAN|165|car
+Car|Luxury SUV|5-7|PROD_SUV|175|suv
+Car|Premium Van|7-12|PROD_SUV|150|van
+Bike|Normal Bike|2|PROD_BIKE|100|bike
+Bike|Premium Bike|2|PROD_BIKE|125|bike
+Bike|Sports Bike|2|PROD_BIKE|150|bike
+Bike|Cruiser Bike|2|PROD_BIKE|140|bike
+Bike|Electric Bike|2|PROD_BIKE|90|bike
+Bike|Scooter|2|PROD_SCOOTER|100|scooter
+Bike|Electric Scooter|2|PROD_SCOOTER|90|scooter
+Auto|Normal Passenger Auto|3|PROD_AUTO|100|auto
+Auto|Share Auto|5-7|PROD_AUTO|115|auto
+Auto|Electric Passenger Auto|3-5|PROD_AUTO|95|auto
+Auto|Cargo Auto|Payload|PROD_AUTO|130|cargo
+Auto|Large Cargo Auto|Payload|PROD_AUTO|155|cargo
+Tempo|Mini Tempo|Payload|PROD_AUTO|170|truck
+Tempo|Tata Ace Type|Payload|PROD_AUTO|185|truck
+Tempo|Pickup Truck|Payload|PROD_AUTO|205|truck
+Tempo|Tata 407 Type|Payload|PROD_AUTO|260|truck
+Tempo|Goods Carrier|Payload|PROD_AUTO|230|truck
+Tempo Traveller|9 Seater|9|PROD_SUV|140|van
+Tempo Traveller|12 Seater|12|PROD_SUV|165|van
+Tempo Traveller|17 Seater|17|PROD_SUV|200|van
+Tempo Traveller|20 Seater|20|PROD_SUV|225|van
+Van|Passenger Van|7-12|PROD_SUV|130|van
+JCB|Backhoe Loader|2DX,3DX,3DX Plus,3DX Super,4DX|JCB_3DX|100|backhoe
+JCB|Excavator|Mini,Medium,Heavy|HEAVY_EXCAVATOR|80|excavator
+JCB|Wheeled Excavator|Wheeled excavator|HEAVY_EXCAVATOR|95|excavator
+JCB|Crawler Excavator|Tracked excavator|HEAVY_EXCAVATOR|105|excavator
+JCB|Wheel Loader|Front-end loader|JCB_3DX|135|loader
+JCB|Skid Steer Loader|Compact loader|JCB_3DX|95|loader
+JCB|Telehandler|Telescopic handler|MOBILE_CRANE|80|forklift
+JCB|Mini Excavator|Compact excavator|MINI_EXCAVATOR|105|excavator
+JCB|Compactor|Soil compactor|ROAD_ROLLER|105|roller
+JCB|Motor Grader|Road grading equipment|ROAD_ROLLER|150|grader
+Excavator|Mini||MINI_EXCAVATOR|100|excavator
+Excavator|Medium||HEAVY_EXCAVATOR|75|excavator
+Excavator|Heavy||HEAVY_EXCAVATOR|100|excavator
+Crane|Hydra||MOBILE_CRANE|75|crane
+Crane|Mobile||MOBILE_CRANE|100|crane
+Crane|Tower||MOBILE_CRANE|175|crane
+Crane|Crawler||MOBILE_CRANE|150|crane
+Road Roller|Single Drum||ROAD_ROLLER|100|roller
+Road Roller|Double Drum||ROAD_ROLLER|120|roller
+Road Roller|Pneumatic||ROAD_ROLLER|130|roller
+Tractor|Normal||JCB_3DX|60|tractor
+Tractor|4WD||JCB_3DX|80|tractor
+Tractor|Tractor with Trailer||JCB_3DX|95|tractor
+Dumper|Mini Dumper||JCB_3DX|85|dumper
+Dumper|Site Dumper||JCB_3DX|125|dumper
+Tipper|6 Wheel||JCB_3DX|120|dumper
+Tipper|10 Wheel||JCB_3DX|160|dumper
+Tipper|12 Wheel||JCB_3DX|185|dumper
+Loader|Wheel Loader||JCB_3DX|130|loader
+Loader|Skid Steer||JCB_3DX|90|loader
+Forklift|2 Ton||JCB_3DX|75|forklift
+Forklift|3 Ton||JCB_3DX|95|forklift
+Forklift|5 Ton||JCB_3DX|125|forklift
+Concrete Equipment|Mixer||JCB_3DX|60|mixer
+Concrete Equipment|Transit Mixer||JCB_3DX|155|mixer
+Concrete Equipment|Concrete Pump||JCB_3DX|190|mixer
+Road Equipment|Motor Grader||ROAD_ROLLER|145|grader
+Road Equipment|Paver Finisher||ROAD_ROLLER|180|grader
+Lifting Equipment|Scissor Lift||MOBILE_CRANE|55|lift
+Lifting Equipment|Boom Lift||MOBILE_CRANE|75|lift
+Trailer|Flatbed||JCB_3DX|120|trailer
+Trailer|Lowbed||JCB_3DX|155|trailer

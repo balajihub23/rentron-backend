@@ -26,12 +26,49 @@ public class ProductController {
         return ResponseEntity.ok(ApiResponse.success("Products retrieved successfully", productRepository.findAll()));
     }
 
+    // Keep the stored gallery intact when local and production upload folders differ.
+    String availableImage(String gallery) {
+        if (gallery == null || gallery.isBlank()) return "";
+        String value = gallery.trim();
+        if (value.startsWith("data:")) return value;
+        String[] images;
+        try {
+            images = value.startsWith("[")
+                    ? new com.fasterxml.jackson.databind.ObjectMapper().readValue(value, String[].class)
+                    : value.split(",");
+        } catch (java.io.IOException invalidGallery) {
+            return "";
+        }
+        for (String image : images) {
+            if (image == null || image.isBlank()) continue;
+            image = image.trim();
+            if (!image.startsWith("/uploads/")) {
+                if (image.startsWith("https://") || image.startsWith("http://") || image.startsWith("data:image/")) return image;
+                continue;
+            }
+            try {
+                var path = uploads.root().resolve(image.substring("/uploads/".length())).normalize();
+                if (path.startsWith(uploads.root()) && java.nio.file.Files.isRegularFile(path)) return image;
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Continue to the next entry in legacy galleries.
+            }
+        }
+        return "";
+    }
+
+    private Product bookingView(Product product) {
+        Product view = new Product();
+        org.springframework.beans.BeanUtils.copyProperties(product, view);
+        view.setImageUrl(availableImage(product.getImageUrl()));
+        return view;
+    }
+
     @GetMapping("/bookable")
     public ResponseEntity<ApiResponse<List<Product>>> bookable() {
         var priced = pricingRepository.findAll().stream().filter(p -> Boolean.TRUE.equals(p.getActive()))
                 .map(p -> p.getProductId()).collect(java.util.stream.Collectors.toSet());
         return ResponseEntity.ok(ApiResponse.success("Available products", productRepository.findAll().stream()
-                .filter(p -> Boolean.TRUE.equals(p.getActive()) && priced.contains(p.getId())).toList()));
+                .filter(p -> Boolean.TRUE.equals(p.getActive()) && priced.contains(p.getId())).map(this::bookingView).toList()));
     }
 
     @GetMapping("/machinery-catalog")
@@ -47,8 +84,11 @@ public class ProductController {
                 .toList();
 
         List<java.util.Map<String, Object>> result = new java.util.ArrayList<>();
+        var activeRates = pricingRepository.findAll().stream()
+                .filter(rate -> Boolean.TRUE.equals(rate.getActive()))
+                .collect(java.util.stream.Collectors.toMap(com.jcbbooking.model.Pricing::getProductId, rate -> rate));
         for (Product p : machineryProducts) {
-            com.jcbbooking.model.Pricing pricing = pricingRepository.findByProductIdAndActiveTrue(p.getId()).orElse(null);
+            com.jcbbooking.model.Pricing pricing = activeRates.get(p.getId());
             if (pricing == null) continue;
             java.util.Map<String, Object> item = new java.util.HashMap<>();
             item.put("id", p.getCode() != null ? p.getCode().toLowerCase() : String.valueOf(p.getId()));
@@ -64,7 +104,7 @@ public class ProductController {
                     ? pricing.getDailyRate()
                     : 8000.0);
             item.put("advancePercentage", 30);
-            item.put("image", p.getImageUrl() != null && !p.getImageUrl().isEmpty() ? p.getImageUrl() : "🚜");
+            item.put("image", availableImage(p.getImageUrl()));
             item.put("specs", p.getDescription());
             item.put("description", p.getDescription() != null ? p.getDescription() : p.getName());
             result.add(item);
@@ -101,7 +141,7 @@ public class ProductController {
             existing.setProductType(product.getProductType());
             existing.setCategory(product.getCategory());
             existing.setDescription(product.getDescription());
-            existing.setImageUrl(product.getImageUrl());
+            if (product.getImageUrl() != null) existing.setImageUrl(product.getImageUrl());
             if (product.getActive() != null) {
                 existing.setActive(product.getActive());
             }
@@ -112,27 +152,7 @@ public class ProductController {
         return ResponseEntity.ok(ApiResponse.success(isNew ? "Product created successfully" : "Product updated successfully", saved));
     }
 
-    @org.springframework.beans.factory.annotation.Value("${core.fileTransfer.primaryUploadFolder:/opt/microservice/upload/images}")
-    private String primaryUploadFolder;
-
-    private String resolveBaseDirectory() {
-        String baseDirStr = primaryUploadFolder;
-        try {
-            java.io.File baseDir = new java.io.File(baseDirStr);
-            if (!baseDir.exists()) {
-                baseDir.mkdirs();
-            }
-            if (!baseDir.canWrite()) {
-                baseDirStr = System.getProperty("user.dir") + java.io.File.separator + "uploads" + java.io.File.separator + "images";
-                new java.io.File(baseDirStr).mkdirs();
-            }
-        } catch (Exception ex) {
-            log.warn("Lacking permissions for configured path: {}. Falling back to workspace folders.", baseDirStr);
-            baseDirStr = System.getProperty("user.dir") + java.io.File.separator + "uploads" + java.io.File.separator + "images";
-            new java.io.File(baseDirStr).mkdirs();
-        }
-        return baseDirStr;
-    }
+    private final com.jcbbooking.config.UploadFolder uploads;
 
     @PostMapping("/{id}/upload-images")
     public ResponseEntity<ApiResponse<Product>> uploadProductImages(
@@ -145,7 +165,7 @@ public class ProductController {
         }
 
         try {
-            String baseDirStr = resolveBaseDirectory();
+            String baseDirStr = uploads.root().toString();
             String targetFolderStr = baseDirStr + java.io.File.separator + "product" + java.io.File.separator + id;
             java.io.File targetFolder = new java.io.File(targetFolderStr);
             if (!targetFolder.exists()) {
@@ -157,7 +177,7 @@ public class ProductController {
                 for (org.springframework.web.multipart.MultipartFile file : files) {
                     if (file.isEmpty()) continue;
                     String originalFilename = file.getOriginalFilename();
-                    String cleanName = System.currentTimeMillis() + "_" + (originalFilename != null ? originalFilename.replaceAll("[^a-zA-Z0-9._-]", "_") : "image.jpg");
+                    String cleanName = java.util.UUID.randomUUID() + "_" + (originalFilename != null ? originalFilename.replaceAll("[^a-zA-Z0-9._-]", "_") : "image.jpg");
                     
                     java.nio.file.Path destinationPath = java.nio.file.Paths.get(targetFolderStr, cleanName);
                     java.nio.file.Files.copy(file.getInputStream(), destinationPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -169,21 +189,24 @@ public class ProductController {
             java.util.List<String> currentList = new java.util.ArrayList<>();
             String existingStr = product.getImageUrl();
             if (existingStr != null && !existingStr.trim().isEmpty()) {
-                String clean = existingStr.replaceAll("[\\[\\]\"]", "");
-                for (String part : clean.split(",")) {
-                    if (!part.trim().isEmpty()) {
-                        currentList.add(part.trim());
-                    }
+                if (existingStr.trim().startsWith("[")) {
+                    currentList.addAll(java.util.Arrays.asList(new com.fasterxml.jackson.databind.ObjectMapper()
+                            .readValue(existingStr, String[].class)));
+                } else if (existingStr.startsWith("data:")) {
+                    currentList.add(existingStr);
+                } else {
+                    for (String part : existingStr.split(",")) if (!part.isBlank()) currentList.add(part.trim());
                 }
             }
             currentList.addAll(uploadedUrls);
-
-            product.setImageUrl(String.join(",", currentList));
+            product.setImageUrl(currentList.stream().anyMatch(url -> url.startsWith("data:"))
+                    ? new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(currentList)
+                    : String.join(",",currentList));
             Product saved = productRepository.save(product);
-            return ResponseEntity.ok(ApiResponse.success("Images saved to C:\\opt\\microservice\\upload\\images\\product\\" + id, saved));
+            return ResponseEntity.ok(ApiResponse.success("Images uploaded", saved));
         } catch (Exception e) {
             log.error("Error saving product images", e);
-            return ResponseEntity.internalServerError().body(ApiResponse.error("Image upload failed: " + e.getMessage()));
+            return ResponseEntity.internalServerError().body(ApiResponse.error("Image upload failed"));
         }
     }
 

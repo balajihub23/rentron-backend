@@ -9,6 +9,10 @@ import java.util.List;
 @Repository
 public interface VehicleRepository extends JpaRepository<Vehicle, Long> {
 
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select v from Vehicle v where v.id = :id")
+    java.util.Optional<Vehicle> findForUpdate(@org.springframework.data.repository.query.Param("id") Long id);
+
     List<Vehicle> findByUserIdOrderByCreatedAtDesc(Long userId);
 
     List<Vehicle> findByDriverIdOrderByCreatedAtDesc(Long driverId);

@@ -103,14 +103,13 @@ public class PartnerController {
 
         // ADMIN has unrestricted visibility
         List<Contractor> contractors = contractorRepository.findAll();
-        contractors.forEach(c -> c.setAssignedDrivers(driverRepository.findAllByContractorId(c.getId())));
         List<Driver> drivers = driverRepository.findAll();
+        var byContractor = drivers.stream().filter(d -> d.getContractorId() != null)
+            .collect(Collectors.groupingBy(Driver::getContractorId));
+        contractors.forEach(c -> c.setAssignedDrivers(byContractor.getOrDefault(c.getId(), List.of())));
 
         List<PartnerApproval> approvals = partnerApprovalRepository.findAll();
-        approvals.forEach(app -> {
-            String eType = "CONTRACTOR".equalsIgnoreCase(app.getPartnerType()) ? "CONTRACTOR" : "DRIVER";
-            app.setDocuments(documentRepository.findAllByEntityTypeAndEntityId(eType, app.getId()));
-        });
+        attachDocuments(approvals);
 
         // Compute Metric Stats
         long totalContractors = contractors.size();
@@ -158,6 +157,17 @@ public class PartnerController {
     private String formatDateOnly(java.time.LocalDateTime dt) {
         if (dt == null) return "";
         return dt.toLocalDate().toString();
+    }
+
+    private void attachDocuments(List<PartnerApproval> applications) {
+        var groups = applications.stream().filter(a -> a.getId() != null)
+            .collect(Collectors.groupingBy(a -> "CONTRACTOR".equalsIgnoreCase(a.getPartnerType()) ? "CONTRACTOR" : "DRIVER"));
+        groups.forEach((type, rows) -> {
+            var ids = rows.stream().map(PartnerApproval::getId).distinct().toList();
+            var documents = documentRepository.findAllByEntityTypeAndEntityIdIn(type, ids).stream()
+                .collect(Collectors.groupingBy(Document::getEntityId));
+            rows.forEach(row -> row.setDocuments(documents.getOrDefault(row.getId(), List.of())));
+        });
     }
 
     @GetMapping("/verification-queue")
@@ -247,12 +257,7 @@ public class PartnerController {
 
         List<PartnerApproval> result = stream.collect(Collectors.toList());
 
-        result.forEach(app -> {
-            if (app.getId() != null) {
-                String eType = "CONTRACTOR".equalsIgnoreCase(app.getPartnerType()) ? "CONTRACTOR" : "DRIVER";
-                app.setDocuments(documentRepository.findAllByEntityTypeAndEntityId(eType, app.getId()));
-            }
-        });
+        attachDocuments(result);
 
         return ResponseEntity.ok(ApiResponse.success("Verification queue retrieved successfully", result));
     }

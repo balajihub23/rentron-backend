@@ -110,6 +110,12 @@ public class Vehicle {
     @Column(name = "insurance_url", columnDefinition = "LONGTEXT")
     private String insuranceUrl;
 
+    @Column(name = "insurance_policy_number")
+    private String insurancePolicyNumber;
+
+    @Column(name = "insurance_provider")
+    private String insuranceProvider;
+
     @Lob
     @Column(name = "front_photo_url", columnDefinition = "LONGTEXT")
     private String frontPhotoUrl;

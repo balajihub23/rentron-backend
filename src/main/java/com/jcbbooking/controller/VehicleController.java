@@ -102,8 +102,21 @@ public class VehicleController {
         return ResponseEntity.ok(response);
     }
 
+    @ExceptionHandler(VehicleService.RegistrationException.class)
+    public ResponseEntity<Map<String, Object>> registrationError(VehicleService.RegistrationException error) {
+        return ResponseEntity.status(error.status).body(Map.of("success", false, "message", error.getMessage()));
+    }
+
     @PostMapping
-    public ResponseEntity<Map<String, Object>> createVehicle(@RequestBody Vehicle vehicle) {
+    public ResponseEntity<Map<String, Object>> createVehicle(@RequestBody Vehicle vehicle,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        if (principal != null && !"ADMIN".equals(principal.getUser().getRole().name())) {
+            Driver owner = driverRepository.findByUserId(principal.getId())
+                .orElseGet(() -> driverRepository.findByPhone(principal.getUser().getPhone()).orElse(null));
+            if (owner == null) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "Complete your driver profile first."));
+            vehicle.setUserId(principal.getId());
+            vehicle.setDriverId(owner.getId());
+        }
         Vehicle saved = vehicleService.createVehicle(vehicle);
         Map<String, Object> response = new HashMap<>();
         response.put("success", true);
@@ -122,6 +135,7 @@ public class VehicleController {
         return ResponseEntity.ok(response);
     }
 
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @RequestMapping(value = "/{id}/approve", method = {RequestMethod.PUT, RequestMethod.POST})
     public ResponseEntity<Map<String, Object>> approveVehicle(@PathVariable Long id) {
         Vehicle approved = vehicleService.approveVehicle(id);
@@ -132,6 +146,7 @@ public class VehicleController {
         return ResponseEntity.ok(response);
     }
 
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @RequestMapping(value = "/{id}/reject", method = {RequestMethod.PUT, RequestMethod.POST})
     public ResponseEntity<Map<String, Object>> rejectVehicle(
             @PathVariable Long id,

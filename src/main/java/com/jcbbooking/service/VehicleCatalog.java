@@ -50,7 +50,7 @@ public class VehicleCatalog {
         return jdbc.query("""
                 SELECT t.id, m.id, s.id, m.booking_product_id, t.name, m.name, s.name, t.code, m.code
                 FROM vehicle_types t
-                LEFT JOIN vehicle_models m ON m.vehicle_type_id=t.id AND m.active=1
+                LEFT JOIN vehicle_models m ON m.vehicle_type_id=t.id AND m.active=1 AND m.archived_at IS NULL
                 LEFT JOIN vehicle_sub_models s ON s.vehicle_model_id=m.id AND s.active=1
                 WHERE t.active=1
                 """, (rs, i) -> new Option(rs.getObject(1, Long.class), rs.getObject(2, Long.class),

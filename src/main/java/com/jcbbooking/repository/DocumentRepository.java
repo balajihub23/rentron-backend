@@ -7,5 +7,6 @@ import java.util.List;
 
 @Repository
 public interface DocumentRepository extends JpaRepository<Document, Long> {
+    List<Document> findAllByEntityTypeAndEntityIdIn(String entityType, List<Long> ids);
     List<Document> findAllByEntityTypeAndEntityId(String entityType, Long entityId);
 }

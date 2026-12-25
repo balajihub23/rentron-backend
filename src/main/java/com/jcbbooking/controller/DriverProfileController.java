@@ -29,6 +29,15 @@ import java.util.Optional;
 public class DriverProfileController {
     private final com.jcbbooking.service.VehicleCatalog vehicleCatalog;
 
+    private final com.jcbbooking.repository.VehicleRepository workVehicles;
+
+    private boolean canWork(Driver driver) {
+        return java.util.Set.of("ACTIVE", "APPROVED", "OFFLINE", "BUSY", "ONLINE", "VERIFIED")
+            .contains(String.valueOf(driver.getStatus()).toUpperCase(java.util.Locale.ROOT))
+            && workVehicles.findByDriverIdOrderByCreatedAtDesc(driver.getId()).stream()
+                .anyMatch(v -> "APPROVED".equalsIgnoreCase(v.getStatus()) || "ACTIVE".equalsIgnoreCase(v.getStatus()));
+    }
+
     private final DriverRepository driverRepository;
     private final UserRepository userRepository;
     private final UserPreferenceRepository userPreferenceRepository;
@@ -119,6 +128,7 @@ public class DriverProfileController {
             }
         }
 
+        if (driver != null) driver.setWorkEligible(canWork(driver));
         return ResponseEntity.ok(ApiResponse.success("Profile retrieved successfully", driver));
     }
 
@@ -260,6 +270,9 @@ public class DriverProfileController {
             }
         }
 
+        if (!canWork(driver)) {
+            return ResponseEntity.status(403).body(ApiResponse.error("Driver and vehicle approval are required."));
+        }
         driver.setIsOnline(targetOnline);
         if (Boolean.TRUE.equals(targetOnline)) {
             driver.setLocationUpdatedAt(LocalDateTime.now());
@@ -640,7 +653,28 @@ public class DriverProfileController {
         return ResponseEntity.ok(ApiResponse.success("Ride completed successfully", saved));
     }
 
-    @PostMapping("/bookings/{id}/proof")
+    private final com.jcbbooking.config.UploadFolder uploads;
+
+    @PostMapping(value="/bookings/{id}/proof", consumes="multipart/form-data")
+    @Transactional
+    public ResponseEntity<ApiResponse<com.jcbbooking.model.Booking>> uploadProofFile(
+            @PathVariable Long id, @RequestParam("file") org.springframework.web.multipart.MultipartFile file,
+            @AuthenticationPrincipal CustomUserDetails userDetails) throws java.io.IOException {
+        Driver driver = getAuthenticatedDriver(userDetails);
+        var booking = bookingRepository.findById(id).orElse(null);
+        if (driver == null || booking == null || !driver.getId().equals(booking.getDriverId()))
+            return ResponseEntity.status(403).body(ApiResponse.error("Booking not assigned to this driver"));
+        String path;
+        try {
+            path = com.jcbbooking.service.ImageStorage.store(uploads.root(), "proof/" + id, file);
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(ApiResponse.error(ex.getMessage()));
+        }
+        booking.setWorksitePhotoUrl(path);
+        return ResponseEntity.ok(ApiResponse.success("Completion proof uploaded", bookingRepository.save(booking)));
+    }
+
+    @PostMapping(value="/bookings/{id}/proof", consumes="application/json")
     @Transactional
     public ResponseEntity<ApiResponse<com.jcbbooking.model.Booking>> uploadCompletionProof(
             @PathVariable Long id,
@@ -656,7 +690,7 @@ public class DriverProfileController {
         if (body != null && body.containsKey("photoUrl")) {
             effectiveUrl = (String) body.get("photoUrl");
         }
-        if (effectiveUrl == null || effectiveUrl.trim().isEmpty()) {
+        if (effectiveUrl == null || effectiveUrl.trim().isEmpty() || effectiveUrl.trim().startsWith("data:")) {
             return ResponseEntity.badRequest().body(ApiResponse.error("photoUrl is required"));
         }
 
