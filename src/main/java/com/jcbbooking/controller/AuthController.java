@@ -17,6 +17,13 @@ public class AuthController {
     @org.springframework.beans.factory.annotation.Value("${rentron.local-test-otp:false}")
     private boolean localTestOtp;
 
+    @org.springframework.beans.factory.annotation.Value("${test_otp_enable:0}")
+    private String testOtpEnable;
+
+    private boolean isTestOtpEnabled() {
+        return localTestOtp || "1".equals(testOtpEnable) || "true".equalsIgnoreCase(testOtpEnable);
+    }
+
     private final AuthService authService;
 
     @PostMapping("/send-otp")
@@ -25,7 +32,7 @@ public class AuthController {
         String rawOtp = dispatch.code();
         java.util.Map<String, Object> data = new java.util.HashMap<>();
         data.put("phone", request.getPhone());
-        if (localTestOtp) data.put("testOtp", rawOtp);
+        if (isTestOtpEnabled()) data.put("testOtp", rawOtp);
         if (!dispatch.smsAccepted() && data.get("testOtp") == null) {
             return ResponseEntity.status(503).body(ApiResponse.error("Verification code delivery is unavailable. Please try again later."));
         }
